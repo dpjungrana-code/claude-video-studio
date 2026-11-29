@@ -537,9 +537,77 @@ def _cap_alpha(c, t):
     return 0.55 if t - c["t0"] < 3 / FPS else 1.0              # dim for 3 frames, then full
 
 
+# ---------------------------------------------------------------------- colour (SDR BT.709)
+# Everything is delivered as SDR BT.709, limited range, and tagged so.  ffmpeg's RGB<->YUV
+# default is BT.601 (ffmpeg 4.x always; untagged output in any version): measured on the channel
+# palette that shifts colours by up to 12 levels (crimson 184,41,36 -> 194,53,31), so both
+# directions are explicit.  HDR sources (PQ/HLG, e.g. iPhone Dolby Vision) are tone-mapped.
+BT709_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+SET_709 = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"   # frame props: every encoder
+TO_709 = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p," + SET_709
+HDR_TRC = {"smpte2084": "HDR10/PQ", "arib-std-b67": "HLG"}
+MATRIX = {"bt709": "bt709", "smpte170m": "bt601", "bt470bg": "bt601", "bt2020nc": "bt2020", "bt2020c": "bt2020"}
+
+
+def color_info(path):
+    r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=pix_fmt,color_range,color_space,color_transfer,color_primaries,bits_per_raw_sample",
+                        "-of", "json", path], capture_output=True, text=True)
+    try:
+        st = json.loads(r.stdout)["streams"][0]
+    except (KeyError, IndexError, ValueError):
+        return {}
+    pf = st.get("pix_fmt", "")
+    st["bits"] = 10 if ("10" in pf or "p010" in pf) else 12 if "12" in pf else 8
+    st["hdr"] = HDR_TRC.get(st.get("color_transfer", ""))
+    st["tin"] = st.get("color_transfer") if st["hdr"] else None
+    wide = "bt2020" in (st.get("color_space", "") + st.get("color_primaries", ""))
+    if not st["hdr"] and st["bits"] >= 10 and wide:      # 10-bit BT.2020, transfer untagged: iPhone HLG
+        st["hdr"], st["tin"] = "HLG (assumed: 10-bit BT.2020, transfer untagged)", "arib-std-b67"
+    return st
+
+
+def describe_color(ci):
+    if not ci:
+        return "unknown colour"
+    return "%d-bit %s %s/%s/%s %s range" % (ci["bits"], ci["hdr"] or "SDR", ci.get("color_primaries", "?"),
+                                            ci.get("color_transfer", "?"), ci.get("color_space", "?"),
+                                            "limited" if ci.get("color_range") != "pc" else "full")
+
+
+_ZSCALE = {}
+
+
+def has_zscale():
+    if "v" not in _ZSCALE:
+        r = subprocess.run([FFMPEG, "-hide_banner", "-filters"], capture_output=True, text=True)
+        _ZSCALE["v"] = " zscale " in r.stdout
+    return _ZSCALE["v"]
+
+
+def source_vf(path, w, h):
+    """Filter chain: source -> SDR BT.709 RGB at w x h (lanczos; 4K stays native)."""
+    ci = color_info(path)
+    pre = ""
+    if ci.get("hdr"):
+        if not has_zscale():
+            sys.exit("%s is %s HDR; this ffmpeg has no zscale (libzimg) to tone-map it to SDR BT.709.\n"
+                     "Use an ffmpeg built with libzimg (Colab's apt ffmpeg has it) or export the clip as SDR."
+                     % (os.path.basename(path), ci["hdr"]))
+        pre = ("zscale=tin=%s:pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+               "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p," % ci["tin"])
+        m, rng = "bt709", "tv"
+    else:
+        m = MATRIX.get(ci.get("color_space", ""), "bt709")
+        rng = "pc" if ci.get("color_range") == "pc" else "tv"
+    return (pre + "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos:in_color_matrix=%s:in_range=%s,"
+            "crop=%d:%d" % (w, h, m, rng, w, h))
+
+
 def _encoder_proc(out, enc, n_hint=None):
     cmd = [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "%dx%d" % (W, H),
-           "-r", str(FPS), "-i", "-"] + enc_args(enc, "seg") + ["-pix_fmt", "yuv420p", "-r", str(FPS), "-an", out]
+           "-r", str(FPS), "-i", "-", "-vf", TO_709] + enc_args(enc, "seg") + \
+          ["-pix_fmt", "yuv420p"] + BT709_TAGS + ["-r", str(FPS), "-an", out]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -611,7 +679,7 @@ def _aroll_frames(job):
     for any caption whose lower-third box would cover a detected face."""
     import cv2
     n = job["n"]
-    vf = "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,crop=%d:%d,fps=%d" % (W, H, W, H, FPS)
+    vf = job["vf"] + ",fps=%d" % FPS
     cmd = [FFMPEG, "-v", "error", "-ss", "%.3f" % job["t_in"], "-i", job["src"], "-t", "%.3f" % (n / FPS + 0.5),
            "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -772,7 +840,8 @@ def _jobs(TL, P, enc):
                 job = dict(kind="doc", name="scene_%03d" % sc["i"], scene=sc, caps=caps, cost=sc["dur"] * 0.25)
                 jobs.append(job)
         else:
-            job = dict(kind="aroll", name="aroll_%s" % p["role"], src=p["src"], t_in=p["t_in"], n=p["n"],
+            job = dict(kind="aroll", name="aroll_%s" % p["role"], src=p["src"], vf=source_vf(p["src"], W, H),
+                       t_in=p["t_in"], n=p["n"],
                        caps=p["caps"], cost=p["n"] / FPS * 0.06)
             jobs.append(job)
     for j in jobs:
@@ -820,7 +889,10 @@ def stage_render(a, P):
             if sz:
                 how = ("native" if sz == (W, H) else "downscaled (lanczos)" if sz[0] >= W and sz[1] >= H
                        else "upscaled (lanczos)")
-                print("  %-6s source %dx%d -> %dx%d %s" % (p["role"], sz[0], sz[1], W, H, how))
+                ci = color_info(p["src"])
+                print("  %-6s source %dx%d -> %dx%d %s; %s -> %s" % (
+                    p["role"], sz[0], sz[1], W, H, how, describe_color(ci),
+                    "tone-mapped (zscale/hable) to SDR BT.709" if ci.get("hdr") else "SDR BT.709 (no tone-map needed)"))
     media = media_index(P)
     jobs = _jobs(TL, P, enc)
     todo = [j for j in jobs if a.force or not (os.path.exists(j["out"]) and os.path.exists(j["out"] + ".ok")
@@ -854,7 +926,7 @@ def stage_render(a, P):
     fc = ("[0:v]settb=AVTB,fps=%d,format=yuv420p[v0];[1:v]settb=AVTB,fps=%d,format=yuv420p[v1];"
           "[2:v]settb=AVTB,fps=%d,format=yuv420p[v2];"
           "[v0][v1]xfade=transition=fade:duration=%.3f:offset=%.3f[v01];"
-          "[v01][v2]xfade=transition=fade:duration=%.3f:offset=%.3f,format=yuv420p[v]") % (
+          "[v01][v2]xfade=transition=fade:duration=%.3f:offset=%.3f,format=yuv420p," + SET_709 + "[v]") % (
         FPS, FPS, FPS, xf, off1, xf, off2)
     tmp = os.path.join(P.build, "final_tmp.mp4")
     cmd = [FFMPEG, "-v", "error", "-stats", "-y"]
@@ -862,7 +934,8 @@ def stage_render(a, P):
         cmd += ["-i", i]
     cmd += ["-i", mix, "-filter_complex", fc, "-map", "[v]", "-map", "3:a"]
     for attempt in (enc, "x264"):
-        r = subprocess.run(cmd + enc_args(attempt, "final") + ["-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac",
+        r = subprocess.run(cmd + enc_args(attempt, "final") + ["-pix_fmt", "yuv420p"] + BT709_TAGS +
+                           ["-r", str(FPS), "-c:a", "aac",
                                                           "-b:a", "192k", "-ar", "48000", "-shortest",
                                                           "-movflags", "+faststart", tmp])
         if r.returncode == 0:
@@ -899,8 +972,8 @@ def _still(job):
     else:
         t = job["t_in"] + job["at"]
         raw = subprocess.run([FFMPEG, "-v", "error", "-ss", "%.2f" % t, "-i", job["src"], "-frames:v", "1", "-vf",
-                              "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,crop=%d:%d" % (W, H, W, H),
-                              "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+                              source_vf(job["src"], W, H), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             capture_output=True).stdout
         u8 = np.frombuffer(raw, np.uint8)[:W * H * 3].reshape(H, W, 3) if len(raw) >= W * H * 3 else \
             np.zeros((H, W, 3), np.uint8)
         c = _cap_at(job["caps"], job["at"])
