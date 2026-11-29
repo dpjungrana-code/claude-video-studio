@@ -31,6 +31,7 @@ def font_path():
             return path, idx
     raise FileNotFoundError("No Devanagari font found (Linux: apt-get install fonts-noto-core)")
 YELLOW = (255, 226, 26)
+BASE_W = {"shorts": 1080, "youtube": 1920}      # width each caption format was designed at
 OUTLINE = (23, 11, 8)
 _FONTS = {}
 
@@ -44,25 +45,39 @@ def load_font(size):
     return _FONTS[size]
 
 
-def render_caption(text, alpha=1.0, y_frac=None):
-    """RGBA uint8 overlay (H, W, 4) for the current format."""
+def res_scale(width, base=1920.0):
+    """Output-resolution scale: 1.0 at 1920 wide, 2.0 at 3840 (4K)."""
+    return width / float(base)
+
+
+def caption_metrics(size, scale=1.0):
+    """(stroke, shadow) in output px for a caption rendered at `size` output px.
+    Same rule at every resolution: the floors (6 px / 3 px at 1080p) scale too."""
+    return max(int(round(6 * scale)), int(size * 0.12)), max(int(round(3 * scale)), size // 18)
+
+
+def render_caption(text, alpha=1.0, y_frac=None, scale=None):
+    """RGBA uint8 overlay (H, W, 4) for the current format.  `scale` multiplies font size,
+    stroke, shadow and the shrink floor (default: frame width / the format's design width,
+    i.e. 1.0 for the stock shorts/youtube formats)."""
     W, H = CFG.W, CFG.H
-    size = CFG.cap["cap_size"]
+    if scale is None:
+        scale = res_scale(W, BASE_W.get(CFG.name, W))
+    size = int(round(CFG.cap["cap_size"] * scale))
     maxw = CFG.cap["cap_maxw"] * W
     y_center = (y_frac or CFG.cap["cap_y"]) * H
     while True:
         font = load_font(size)
-        stroke = max(6, int(size * 0.12))
+        stroke, sh = caption_metrics(size, scale)
         bb = font.getbbox(text, stroke_width=stroke, language="ne")
-        if bb[2] - bb[0] <= maxw or size <= 40:
+        if bb[2] - bb[0] <= maxw or size <= 40 * scale:
             break
-        size -= 4
+        size -= max(1, int(round(4 * scale)))
     tw, th = bb[2] - bb[0], bb[3] - bb[1]
     im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     x = (W - tw) / 2 - bb[0]
     y = y_center - th / 2 - bb[1]
-    sh = max(3, size // 18)
     d.text((x + sh, y + sh * 1.4), text, font=font, fill=OUTLINE + (150,), stroke_width=stroke,
            stroke_fill=OUTLINE + (150,), language="ne")
     d.text((x, y), text, font=font, fill=YELLOW + (255,), stroke_width=stroke,

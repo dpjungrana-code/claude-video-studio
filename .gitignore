@@ -70,3 +70,7 @@ projects/*/aligned/
 projects/*/stills/
 projects/*/*_transcript.txt
 projects/*/credits.txt
+
+# --- kept private by choice (promo script text) ----------------------------
+projects/panda_remit/script.txt
+projects/panda_remit/align_pins.json

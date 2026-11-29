@@ -30,6 +30,7 @@ FREE = re.compile(r"^(public domain|pd|cc0|cc[- ]by(-sa)?([- ][0-9.]+)?|cc[- ]by
                   r"attribution|no restrictions)", re.I)
 BAD_MIME = ("image/svg+xml", "image/gif", "image/tiff", "application/pdf", "image/webp")
 THUMB_W = 1920        # Commons' standard thumbnail steps are CDN-cached; originals get rate-limited (429)
+THUMB_LADDER = (3840, 2560, 1920)   # 4K exports try the big steps first and step down on 429/5xx
 PEOPLE = re.compile(r"\b(portrait|participants?|people|person|selfie|wedding|family|man|woman|men|women|girl|"
                     r"boy|politician|mayor|president|minister|meeting|conference|edit-a-thon|wife|husband|"
                     r"celebrity|actor|actress|singer)\b", re.I)
@@ -83,11 +84,12 @@ def _slug(s):
 
 
 # ---------------------------------------------------------------- Wikimedia Commons
-def wikimedia_search(query, n=6, min_width=1400, avoid_people=True):
-    """-> [{title, url, page, author, license, w, h}] free-licensed photos only."""
+def wikimedia_search(query, n=6, min_width=1400, avoid_people=True, thumb_w=THUMB_W):
+    """-> [{title, url, page, author, license, w, h}] free-licensed photos only.
+    `url` is the thumb_w-wide thumbnail (or the original when the file is narrower)."""
     q = dict(action="query", format="json", generator="search", gsrsearch="filetype:bitmap " + query,
              gsrnamespace="6", gsrlimit=str(max(10, n * 4)), prop="imageinfo",
-             iiprop="url|size|mime|extmetadata", iiurlwidth=str(THUMB_W))
+             iiprop="url|size|mime|extmetadata", iiurlwidth=str(thumb_w))
     d = json.loads(_get(COMMONS_API + "?" + urllib.parse.urlencode(q)))
     pages = sorted(d.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
     out = []
@@ -115,31 +117,60 @@ def wikimedia_search(query, n=6, min_width=1400, avoid_people=True):
     return out
 
 
-def wikimedia(query, out_dir, n=3, min_width=1400):
-    """Download up to n free photos for `query` -> list of local paths (cached by URL)."""
+_THUMB_RE = re.compile(r"/(\d+)px-")
+
+
+def _ladder(url, thumb_w):
+    """Thumbnail URL at thumb_w, then the smaller standard steps (same file)."""
+    m = _THUMB_RE.search(url)
+    if not m or "/thumb/" not in url:
+        return [url]                                 # original (file narrower than thumb_w)
+    return [_THUMB_RE.sub("/%dpx-" % w, url, count=1) for w in THUMB_LADDER if w <= thumb_w] or [url]
+
+
+def _fname(query, url):
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower() or ".jpg"
+    return "wm_%s_%s%s" % (_slug(query), hashlib.sha1(url.encode()).hexdigest()[:8], ext)
+
+
+def wikimedia(query, out_dir, n=3, min_width=1400, thumb_w=THUMB_W):
+    """Download up to n free photos for `query` -> list of local paths (cached by URL).
+    thumb_w 3840 (4K) tries 3840 -> 2560 -> 1920 px per file: a 429/5xx on a big step only
+    costs one short retry before stepping down, so 4K fetches never stall on rate limits."""
     os.makedirs(out_dir, exist_ok=True)
     paths = []
     try:
-        hits = wikimedia_search(query, n, min_width)
+        hits = wikimedia_search(query, n, min_width, thumb_w=thumb_w)
     except Exception as e:                           # noqa: BLE001
         print("  commons search failed (%s): %s" % (query, e))
         return paths
     for h in hits:
-        ext = os.path.splitext(urllib.parse.urlparse(h["url"]).path)[1].lower() or ".jpg"
-        fn = "wm_%s_%s%s" % (_slug(query), hashlib.sha1(h["url"].encode()).hexdigest()[:8], ext)
-        p = os.path.join(out_dir, fn)
-        if not os.path.exists(p):
+        cands = _ladder(h["url"], thumb_w)
+        have = [u for u in cands if os.path.exists(os.path.join(out_dir, _fname(query, u)))]
+        got = None
+        for u in cands:
+            p = os.path.join(out_dir, _fname(query, u))
+            if os.path.exists(p):
+                got = p
+                break
+            last = u == cands[-1]
             try:
-                data = _get(h["url"], timeout=90)
+                data = _get(u, timeout=120, tries=4 if last else 2)
             except Exception as e:                   # noqa: BLE001
-                print("  download failed:", h["url"], e)
+                if have and not last:
+                    continue
+                print("  download failed%s: %s %s" % ("" if last else " (stepping down)", u, e))
                 continue
             with open(p, "wb") as f:
                 f.write(data)
-            time.sleep(1.0)                          # be polite to Commons
+            got = p
+            time.sleep(1.5 if thumb_w > THUMB_W else 1.0)    # be polite to Commons
+            break
+        if got is None:
+            continue
         _credit(out_dir, "%s | %s | %s | %s | Wikimedia Commons %s" % (
-            fn, h["title"].replace("File:", ""), h["author"], h["license"], h["page"]))
-        paths.append(p)
+            os.path.basename(got), h["title"].replace("File:", ""), h["author"], h["license"], h["page"]))
+        paths.append(got)
     return paths
 
 
@@ -155,7 +186,7 @@ def pexels_key():
     return k
 
 
-def pexels_videos(query, out_dir, n=1, min_w=1920, max_dur=40):
+def pexels_videos(query, out_dir, n=1, min_w=1920, max_dur=40, want_w=None):
     """HD stock clips; returns [] (never raises) when no PEXELS_API_KEY is configured."""
     key = pexels_key()
     if not key:
@@ -176,8 +207,10 @@ def pexels_videos(query, out_dir, n=1, min_w=1920, max_dur=40):
                         and f.get("file_type") == "video/mp4"], key=lambda f: f["width"])
         if not files:
             continue
-        f0 = files[0]
-        fn = "px_%s_%d.mp4" % (_slug(query), v["id"])
+        # smallest file that is at least want_w wide (UHD for 4K), else the largest available
+        big = [f for f in files if want_w and f["width"] >= want_w]
+        f0 = big[0] if big else (files[-1] if want_w else files[0])
+        fn = "px_%s_%d%s.mp4" % (_slug(query), v["id"], "_%d" % f0["width"] if want_w else "")
         p = os.path.join(out_dir, fn)
         if not os.path.exists(p):
             try:
@@ -264,32 +297,39 @@ def capture_page(url, out_png, find=(), width=1600, height=1000, scale=2, scroll
 
 
 # ---------------------------------------------------------------- plan runner
-def fetch_plan(plan, out_dir, refresh=False):
+def fetch_plan(plan, out_dir, refresh=False, thumb_w=THUMB_W):
     """plan: {key: {"commons": ["query", ...], "n": 2, "pexels": "query", "capture": {...}}}
-    -> manifest {key: [paths...]} (written to out_dir/manifest.json, reused unless refresh)."""
+    -> manifest {key: [paths...]} (written to out_dir/manifest.json, reused unless refresh).
+    thumb_w=3840 (4K export) upgrades a 1080p manifest once: bigger photo thumbnails, UHD
+    Pexels files and 3x page captures; files already on disk are reused."""
     os.makedirs(out_dir, exist_ok=True)
     mp = os.path.join(out_dir, "manifest.json")
     man = json.load(open(mp)) if os.path.exists(mp) and not refresh else {}
+    upgrade = thumb_w > man.get("_thumb_w", THUMB_W)
+    four_k = thumb_w > THUMB_W
     for key, spec in plan.items():
         have = [p for p in man.get(key, []) if os.path.exists(os.path.join(out_dir, p))]
-        if have:
+        if have and not upgrade:
             man[key] = have
             continue
         got = []
         if spec.get("capture"):
             c = spec["capture"]
-            png = os.path.join(out_dir, "cap_%s.png" % key)
-            if os.path.exists(png) or capture_page(c["url"], png, c.get("find", ())):
+            png = os.path.join(out_dir, "cap_%s%s.png" % (key, "_4k" if four_k else ""))
+            if os.path.exists(png) or capture_page(c["url"], png, c.get("find", ()), scale=3 if four_k else 2):
                 got.append(png)
         for q in spec.get("commons", []):
-            got += wikimedia(q, out_dir, spec.get("n", 2))
+            got += wikimedia(q, out_dir, spec.get("n", 2), thumb_w=thumb_w)
             if len(got) >= spec.get("n", 2):
                 break
         if spec.get("pexels"):
-            got = pexels_videos(spec["pexels"], out_dir, 1) + got
+            got = pexels_videos(spec["pexels"], out_dir, 1, want_w=3840 if four_k else None) + got
+        if not got and have:                         # upgrade failed: keep the 1080p files
+            got = [os.path.join(out_dir, p) for p in have]
         man[key] = [os.path.relpath(p, out_dir) for p in got]
         print("  %-14s %d file(s)" % (key, len(got)))
         json.dump(man, open(mp, "w"), indent=1, ensure_ascii=False)
+    man["_thumb_w"] = max(thumb_w, man.get("_thumb_w", THUMB_W))
     json.dump(man, open(mp, "w"), indent=1, ensure_ascii=False)
     return man
 

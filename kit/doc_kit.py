@@ -25,9 +25,15 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, features
 
 from . import palette as PAL
-from .caption import font_path
+from .caption import font_path, caption_metrics, res_scale
 
+# Layout is written in DESIGN units (1920 x 1080, as below).  Output can be 1080p or native 4K:
+# every sprite is drawn at density K = output width / 1920 (fonts, strokes, radii, padding,
+# blur) and the compositor maps design units -> output pixels, so nothing is upscaled.
 W, H, FPS = 1920, 1080, 24
+RES = {"1080p": (1920, 1080), "4k": (3840, 2160)}
+OW, OH = RES.get(os.environ.get("DOC_RES", "1080p"), RES["1080p"])     # output pixels
+K = res_scale(OW)
 SAFE = 0.78 * H
 CAP_Y = 0.875
 SR = 48000
@@ -144,8 +150,20 @@ def premult(rgba_u8):
     return a
 
 
+def dw(spr):
+    """Sprite width in design units."""
+    return spr.shape[1] / K
+
+
+def dh(spr):
+    return spr.shape[0] / K
+
+
 @functools.lru_cache(maxsize=1024)
 def _text(spans, size, bold, stroke, stroke_col, shadow):
+    """size / stroke / shadow in design px; rendered at density K (native 4K glyphs)."""
+    if K != 1:
+        size, stroke, shadow = size * K, int(round(stroke * K)), int(round(shadow * K))
     segs = []
     for txt, col in spans:
         for r, k in runs(txt):
@@ -155,7 +173,7 @@ def _text(spans, size, bold, stroke, stroke_col, shadow):
     asc = max(f.getmetrics()[0] for f in fonts.values())
     desc = max(f.getmetrics()[1] for f in fonts.values())
     wid = [fonts[k].getlength(r, **({"language": "ne"} if k == "dev" else {})) for r, k, _ in segs]
-    pad = stroke + 6 + shadow * 2
+    pad = stroke + int(6 * K) + shadow * 2
     w, h = int(sum(wid) + 2 * pad + 2), int(asc + desc + 2 * pad)
     im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
@@ -190,7 +208,7 @@ def text(s, size=60, color=CREAM, bold=True, stroke=0, stroke_col=INK, shadow=0)
 def text_fit(s, size, max_w, **kw):
     while True:
         spr = text(s, size, **kw)
-        if spr.shape[1] <= max_w or size <= 18:
+        if dw(spr) <= max_w or size <= 18:
             return spr
         size = int(size * 0.92)
 
@@ -200,7 +218,7 @@ def wrap(s, size, max_w, bold=True):
     lines, cur = [], ""
     for wd in s.split():
         trial = (cur + " " + wd).strip()
-        if cur and text(trial, size, bold=bold).shape[1] > max_w:
+        if cur and dw(text(trial, size, bold=bold)) > max_w:
             lines.append(cur)
             cur = wd
         else:
@@ -212,8 +230,13 @@ def wrap(s, size, max_w, bold=True):
 
 # ====================================================================== sprites / surfaces
 def surf(w, h):
-    """uint8 premultiplied RGBA drawing surface (cv2 LINE_AA works on 8-bit only)."""
-    return np.zeros((int(h), int(w), 4), np.uint8)
+    """uint8 premultiplied RGBA drawing surface, w x h DESIGN units at density K
+    (cv2 LINE_AA works on 8-bit only).  rrect/poly/line/circle/paste take design units."""
+    return np.zeros((int(h * K), int(w * K), 4), np.uint8)
+
+
+def _th(th):
+    return th if th < 0 else max(1, int(round(th * K)))
 
 
 def c4(col, a=255):
@@ -226,7 +249,8 @@ def to_f(s):
 
 
 def paste(dst, src, x, y):
-    """Premultiplied over at integer position (both float RGBA)."""
+    """Premultiplied over at design position (x, y) (both float RGBA, same density)."""
+    x, y = x * K, y * K
     h, w = src.shape[:2]
     x0, y0 = max(0, int(x)), max(0, int(y))
     x1, y1 = min(dst.shape[1], int(x) + w), min(dst.shape[0], int(y) + h)
@@ -240,7 +264,8 @@ def paste(dst, src, x, y):
 
 
 def rrect(s, x0, y0, x1, y1, r, col, a=255, th=-1):
-    x0, y0, x1, y1, r = int(x0), int(y0), int(x1), int(y1), int(max(1, r))
+    x0, y0, x1, y1, r = int(x0 * K), int(y0 * K), int(x1 * K), int(y1 * K), int(max(1, r * K))
+    th = _th(th)
     cc = c4(col, a)
     if th < 0:
         cv2.rectangle(s, (x0 + r, y0), (x1 - r, y1), cc, -1, cv2.LINE_AA)
@@ -258,7 +283,8 @@ def rrect(s, x0, y0, x1, y1, r, col, a=255, th=-1):
 
 
 def poly(s, pts, col, a=255, th=-1):
-    p = np.round(np.asarray(pts, np.float64) * 16).astype(np.int32).reshape(-1, 1, 2)
+    p = np.round(np.asarray(pts, np.float64) * (16 * K)).astype(np.int32).reshape(-1, 1, 2)
+    th = _th(th)
     if th < 0:
         cv2.fillPoly(s, [p], c4(col, a), cv2.LINE_AA, shift=4)
     else:
@@ -267,19 +293,33 @@ def poly(s, pts, col, a=255, th=-1):
 
 
 def line(s, p, q, col, th, a=255):
-    cv2.line(s, (int(p[0] * 16), int(p[1] * 16)), (int(q[0] * 16), int(q[1] * 16)), c4(col, a), int(th),
+    f = 16 * K
+    cv2.line(s, (int(p[0] * f), int(p[1] * f)), (int(q[0] * f), int(q[1] * f)), c4(col, a), _th(int(th)),
              cv2.LINE_AA, shift=4)
     return s
 
 
 def circle(s, c, r, col, a=255, th=-1):
-    cv2.circle(s, (int(c[0] * 16), int(c[1] * 16)), int(r * 16), c4(col, a), int(th), cv2.LINE_AA, shift=4)
+    f = 16 * K
+    cv2.circle(s, (int(c[0] * f), int(c[1] * f)), int(r * f), c4(col, a), _th(int(th)), cv2.LINE_AA, shift=4)
+
+
+def ell(s, c, axes, rot, start, end, col, th, a=255):
+    """Elliptic arc (design units) on a surf."""
+    cv2.ellipse(s, (int(c[0] * K), int(c[1] * K)), (int(axes[0] * K), int(axes[1] * K)), rot, start, end,
+                c4(col, a), _th(int(th)), cv2.LINE_AA)
+    return s
+
+
+def arc(s, c, r, start, end, col, th, rot=0.0, a=255):
+    return ell(s, c, (r, r), rot, start, end, col, th, a)
     return s
 
 
 def with_shadow(spr, blur=16, op=0.45, dx=10, dy=16):
     """Sprite + soft drop shadow baked in (bigger canvas).  Returns (sprite, ox, oy) offset of
     the original's top-left inside the new sprite."""
+    blur, dx, dy = blur * K, int(round(dx * K)), int(round(dy * K))
     pad = int(blur * 2.2) + max(abs(dx), abs(dy))
     h, w = spr.shape[:2]
     out = np.zeros((h + 2 * pad, w + 2 * pad, 4), np.float32)
@@ -288,8 +328,8 @@ def with_shadow(spr, blur=16, op=0.45, dx=10, dy=16):
     a = cv2.GaussianBlur(a, (0, 0), blur) * op
     out[..., :3] = fl(mix(INK, SHADOW, 0.3))[None, None, :] * a[..., None]
     out[..., 3] = a
-    paste(out, spr, pad, pad)
-    return out, pad, pad
+    paste(out, spr, pad / K, pad / K)
+    return out, pad / K, pad / K
 
 
 # ====================================================================== compositing
@@ -347,11 +387,25 @@ def blit_M(canvas, spr, M, alpha=1.0, mode="over", fast=False):
 
 
 def blit(canvas, spr, x, y, s=1.0, rot=0.0, alpha=1.0, anchor=(0.5, 0.5), cam=None, depth=1.0, mode="over"):
-    h, w = spr.shape[:2]
+    """Place a sprite at design (x, y); output pixels = design * K."""
+    h, w = spr.shape[0] / K, spr.shape[1] / K
     M = T(x, y) @ R(rot) @ Sc(s) @ T(-anchor[0] * w, -anchor[1] * h)
     if cam is not None:
         M = cam.M(depth) @ M
+    if K != 1:
+        M = Sc(K) @ M @ Sc(1 / K)
     return blit_M(canvas, spr, M, alpha, mode)
+
+
+def TK(x, y):
+    """Translate by design units inside a density-K sprite (for Hm @ TK(...))."""
+    return T(x * K, y * K)
+
+
+def to_design(Hm, x, y):
+    """Design-space screen point of design point (x, y) of a sprite mapped by homography Hm."""
+    q = Hm @ np.array([x * K, y * K, 1.0])
+    return q[0] / q[2] / K, q[1] / q[2] / K
 
 
 def blit_H(canvas, spr, Hm, alpha=1.0, mode="over"):
@@ -386,6 +440,7 @@ def plane(w, h, cx, cy, width, rx=0.0, ry=0.0, rz=0.0, f=2200.0, cam=None, depth
     dst = np.stack([cx + P[:, 0] * f / z, cy + P[:, 1] * f / z], 1)
     if cam is not None:
         dst = (np.c_[dst, np.ones(4)] @ cam.M(depth).T)[:, :2]
+    dst = dst * K                                     # design -> output pixels
     src = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float64)
     return cv2.getPerspectiveTransform(src.astype(np.float32), dst.astype(np.float32)).astype(np.float64)
 
@@ -444,10 +499,13 @@ def drift_cam(c, z0=1.0, z1=1.05, pan=(14, -8), fx=W / 2, fy=H * 0.42):
 
 
 # ====================================================================== backgrounds + light
-@functools.lru_cache(maxsize=8)
+@functools.lru_cache(maxsize=4)
 def background(kind="night", seed=3):
-    """Full-frame (H, W, 3) float backdrop, cached.  night | cobalt | paper | desk"""
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    """Full-frame (OH, OW, 3) float backdrop, cached.  night | cobalt | paper | desk"""
+    yy, xx = np.mgrid[0:OH, 0:OW].astype(np.float32)
+    if K != 1:
+        yy /= K
+        xx /= K
     rng = np.random.RandomState(seed)
     r = np.sqrt(((xx - W * 0.5) / (W * 0.62)) ** 2 + ((yy - H * 0.40) / (H * 0.75)) ** 2)
     if kind in ("night", "cobalt"):
@@ -456,18 +514,19 @@ def background(kind="night", seed=3):
         k = np.clip(r, 0, 1)[..., None] ** 1.3
         img = c0 * (1 - k) + c1 * k
     elif kind == "paper":
-        img = np.ones((H, W, 3), np.float32) * fl(PAPER)
+        img = np.ones((OH, OW, 3), np.float32) * fl(PAPER)
         img *= (1 - 0.10 * np.clip(r, 0, 1.2)[..., None] ** 2)
     else:                                                   # desk: top-down warm planks
-        img = np.ones((H, W, 3), np.float32) * fl(WOOD)
+        img = np.ones((OH, OW, 3), np.float32) * fl(WOOD)
         for k, y in enumerate(range(-40, H + 200, 190)):
-            img[max(0, y):max(0, y + 3)] = fl(WOOD_D)
-            img[max(0, y + 3):max(0, y + 190)] *= 1 + 0.04 * ((k % 3) - 1)
+            y0, y3, y190 = int(y * K), int((y + 3) * K), int((y + 190) * K)
+            img[max(0, y0):max(0, y3)] = fl(WOOD_D)
+            img[max(0, y3):max(0, y190)] *= 1 + 0.04 * ((k % 3) - 1)
         grain = cv2.GaussianBlur(rng.normal(0, 1, (H // 4, W)).astype(np.float32), (0, 0), sigmaX=18, sigmaY=1.0)
-        img *= 1 + 0.05 * cv2.resize(grain, (W, H))[..., None]
+        img *= 1 + 0.05 * cv2.resize(grain, (OW, OH))[..., None]
         img *= (1 - 0.16 * np.clip(r, 0, 1.3)[..., None] ** 2)
     n = cv2.GaussianBlur(rng.normal(0, 1, (H // 2, W // 2)).astype(np.float32), (0, 0), 1.2)
-    img *= 1 + 0.018 * cv2.resize(n, (W, H))[..., None]
+    img *= 1 + 0.018 * cv2.resize(n, (OW, OH))[..., None]
     return np.ascontiguousarray(img, np.float32)
 
 
@@ -486,12 +545,12 @@ def dust(canvas, t, n=36, seed=1, op=0.10, col=CREAM):
     rs = rng.randint(2, 6, n)
     c = fl(col)
     for i in range(n):
-        x = int((x0[i] + vx[i] * t) % W)
-        y = int((y0[i] + vy[i] * t) % H)
-        d = _dot(int(rs[i]))
+        x = int(((x0[i] + vx[i] * t) % W) * K)
+        y = int(((y0[i] + vy[i] * t) % H) * K)
+        d = _dot(max(1, int(rs[i] * K)))
         k = d.shape[0]
         ya, xa = y - k // 2, x - k // 2
-        if 0 <= ya and ya + k <= H and 0 <= xa and xa + k <= W:
+        if 0 <= ya and ya + k <= OH and 0 <= xa and xa + k <= OW:
             fl_ = op * (0.6 + 0.4 * math.sin(t * 1.3 + i))
             canvas[ya:ya + k, xa:xa + k] += d * c * fl_
     return canvas
@@ -501,7 +560,7 @@ def dust(canvas, t, n=36, seed=1, op=0.10, col=CREAM):
 def _spot_mask(cx, cy, rx, ry):
     yy, xx = np.mgrid[0:H // 4, 0:W // 4].astype(np.float32) * 4
     m = np.exp(-(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2))
-    return cv2.resize(m, (W, H))[..., None]
+    return cv2.resize(m, (OW, OH))[..., None]
 
 
 def spotlight(canvas, cx, cy, rx=520, ry=420, dark=0.55, warm=0.10):
@@ -511,12 +570,21 @@ def spotlight(canvas, cx, cy, rx=520, ry=420, dark=0.55, warm=0.10):
     return canvas
 
 
+TINT = np.array([1.025, 1.0, 0.965], np.float32)
+LIFT = np.array([0.020, 0.012, 0.006], np.float32)
+
+
 @functools.lru_cache(maxsize=2)
-def _finish_static(h, w):
+def _vignette(h, w):
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     r = np.sqrt(((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2)
-    vig = 1 - 0.30 * np.clip(r - 0.35, 0, None) ** 1.6
-    mul = vig[..., None] * np.array([1.025, 1.0, 0.965], np.float32)
+    return (1 - 0.30 * np.clip(r - 0.35, 0, None) ** 1.6).astype(np.float32)
+
+
+@functools.lru_cache(maxsize=2)
+def _finish_static(h, w):
+    vig = _vignette(h, w)
+    mul = vig[..., None] * TINT
     add = np.array([0.020, 0.012, 0.006], np.float32)[None, None, :] * np.ones((h, w, 1), np.float32)
     return mul.astype(np.float32), add.astype(np.float32)
 
@@ -530,13 +598,24 @@ def _grain(h, w, k=6):
 def doc_finish(img, f, grain=0.022, strength=1.0):
     """Warm tone, lifted blacks, vignette, luma grain (in place, float RGB)."""
     hh, ww = img.shape[:2]
-    mul, add = _finish_static(hh, ww)
-    if strength >= 1:
-        cv2.multiply(img, mul, dst=img)
-        cv2.add(img, add, dst=img)
-    else:
-        img[:] = img * (1 + (mul - 1) * strength) + add * strength
-    g = _grain(hh, ww)[f % 6] * grain
+    if ww <= 1920:                                 # 1080p: precomputed full planes (fastest)
+        mul, add = _finish_static(hh, ww)
+        if strength >= 1:
+            cv2.multiply(img, mul, dst=img)
+            cv2.add(img, add, dst=img)
+        else:
+            img[:] = img * (1 + (mul - 1) * strength) + add * strength
+        g = _grain(hh, ww)[f % 6] * grain
+    else:                                          # 4K: one (H, W) plane + vectors, no 200 MB planes
+        vig = _vignette(hh, ww)[..., None]
+        if strength >= 1:
+            img *= vig
+            img *= TINT
+            img += LIFT
+        else:
+            img[:] = img * (1 + (vig * TINT - 1) * strength) + LIFT * strength
+        # grain lives at design res: same grain size relative to the frame as at 1080p
+        g = cv2.resize(_grain(H, W)[f % 6], (ww, hh), interpolation=cv2.INTER_LINEAR) * grain
     img += g[..., None]
     return img
 
@@ -564,10 +643,12 @@ def _cap_spans(s, emph):
 
 @functools.lru_cache(maxsize=96)
 def caption_sprite(s, size=70, emph=True, max_w=int(W * 0.70)):
+    """size/max_w in design px; stroke + shadow from the shared kit.caption rule."""
     spans = tuple(_cap_spans(s, emph))
     while True:
-        spr = _text(spans, size, True, max(6, int(size * 0.12)), INK, max(3, size // 18))
-        if spr.shape[1] <= max_w or size <= 40:
+        stroke, shadow = caption_metrics(size)
+        spr = _text(spans, size, True, stroke, INK, shadow)
+        if dw(spr) <= max_w or size <= 40:
             return spr
         size -= 4
 
@@ -580,17 +661,33 @@ def burn_caption(img, s, alpha=1.0, y=CAP_Y, size=70):
     return blit(img, spr, W / 2, y * H, alpha=alpha)
 
 
-def caption_box(s, y=CAP_Y, size=70):
+def caption_box(s, y=CAP_Y, size=70, px=False):
+    """Caption bbox in design units (px=True: output pixels)."""
     spr = caption_sprite(s, size)
-    h, w = spr.shape[:2]
-    return (W / 2 - w / 2, y * H - h / 2, W / 2 + w / 2, y * H + h / 2)
+    h, w = dh(spr), dw(spr)
+    b = (W / 2 - w / 2, y * H - h / 2, W / 2 + w / 2, y * H + h / 2)
+    return tuple(v * K for v in b) if px else b
+
+
+def burn_caption_u8(u8, s, alpha=1.0, y=CAP_Y, size=70):
+    """Caption onto a uint8 RGB frame, converting only the caption band to float (cheap at 4K)."""
+    if not s:
+        return u8
+    x0, y0, x1, y1 = caption_box(s, y, size, px=True)
+    a, b = max(0, int(y0) - 4), min(u8.shape[0], int(y1) + 12)
+    band = u8[a:b].astype(np.float32) * (1 / 255.0)
+    spr = caption_sprite(s, size)
+    M = T(u8.shape[1] / 2, y * H * K - a) @ T(-spr.shape[1] / 2, -spr.shape[0] / 2)
+    blit_M(band, spr, M, alpha)
+    u8[a:b] = to_u8(band)
+    return u8
 
 
 # ====================================================================== icons (drawn once)
 @functools.lru_cache(maxsize=128)
 def icon(name, size=220, col=CREAM, accent=CRIMSON):
     """Flat palette icons, drawn at 2x and box-filtered.  Returns premultiplied float RGBA."""
-    S2 = size * 2
+    S2 = size * 2                                  # design units; surf()/primitives add density K
     s = surf(S2, S2)
     u = S2 / 100.0
     th = max(2, int(5 * u))
@@ -605,8 +702,7 @@ def icon(name, size=220, col=CREAM, accent=CRIMSON):
             line(s, P(50 + 26 * math.sin(a), 56 - 26 * math.cos(a)),
                  P(50 + 30 * math.sin(a), 56 - 30 * math.cos(a)), col, th // 2)
     elif name == "headphones":
-        cv2.ellipse(s, (int(50 * u), int(55 * u)), (int(34 * u), int(36 * u)), 0, 180, 360, c4(col), int(8 * u),
-                    cv2.LINE_AA)
+        ell(s, (50 * u, 55 * u), (34 * u, 36 * u), 0, 180, 360, col, int(8 * u))
         rrect(s, 10 * u, 52 * u, 28 * u, 86 * u, 7 * u, accent)
         rrect(s, 72 * u, 52 * u, 90 * u, 86 * u, 7 * u, accent)
     elif name == "note":
@@ -637,8 +733,7 @@ def icon(name, size=220, col=CREAM, accent=CRIMSON):
         rrect(s, 32 * u, 14 * u, 68 * u, 84 * u, 4 * u, INK if name == "phone_off" else SKY)
         rrect(s, 44 * u, 88 * u, 56 * u, 90 * u, 1, RULE)
         if name == "phone_off":
-            cv2.ellipse(s, (int(50 * u), int(52 * u)), (int(12 * u), int(12 * u)), -90, 40, 320, c4(accent),
-                        th, cv2.LINE_AA)
+            ell(s, (50 * u, 52 * u), (12 * u, 12 * u), -90, 40, 320, accent, th)
             line(s, P(50, 36), P(50, 50), accent, th)
     elif name == "watch":
         rrect(s, 38 * u, 2 * u, 62 * u, 98 * u, 6 * u, mix(INK, WOOD_D, 0.5))
@@ -686,13 +781,12 @@ def icon(name, size=220, col=CREAM, accent=CRIMSON):
         s[m[..., 3] > 0] = 0
     elif name == "bag":
         rrect(s, 16 * u, 30 * u, 84 * u, 92 * u, 10 * u, COBALT)
-        cv2.ellipse(s, (int(50 * u), int(32 * u)), (int(18 * u), int(16 * u)), 0, 180, 360, c4(COBALT),
-                    int(6 * u), cv2.LINE_AA)
+        ell(s, (50 * u, 32 * u), (18 * u, 16 * u), 0, 180, 360, COBALT, int(6 * u))
         rrect(s, 28 * u, 52 * u, 72 * u, 76 * u, 5 * u, mix(COBALT, CREAM, 0.3))
     elif name == "brain":
         for (x, y, r) in ((36, 40, 20), (60, 36, 22), (70, 58, 18), (42, 62, 20), (55, 70, 14)):
             circle(s, P(x, y), r * u, mix(SKIN, CREAM, 0.3))
-        cv2.ellipse(s, (int(50 * u), int(50 * u)), (int(6 * u), int(28 * u)), 0, 0, 360, c4(SKIN), th, cv2.LINE_AA)
+        ell(s, (50 * u, 50 * u), (6 * u, 28 * u), 0, 0, 360, SKIN, th)
     elif name == "bulb":
         circle(s, P(50, 40), 28 * u, YELLOW)
         rrect(s, 38 * u, 64 * u, 62 * u, 84 * u, 4 * u, RULE)
@@ -701,7 +795,8 @@ def icon(name, size=220, col=CREAM, accent=CRIMSON):
         poly(s, [P(50, 6), P(96, 90), P(4, 90)], YELLOW)
         rrect(s, 46 * u, 32 * u, 54 * u, 66 * u, 3 * u, INK)
         circle(s, P(50, 77), 5 * u, INK)
-    small = cv2.resize(s, (size, size), interpolation=cv2.INTER_AREA)
+    px = int(round(size * K))
+    small = cv2.resize(s, (px, px), interpolation=cv2.INTER_AREA)
     return to_f(small)
 
 
@@ -713,20 +808,22 @@ def paper_card(w, h, seed=5, col=PAPER, rule=False):
     out = to_f(s)
     rng = np.random.RandomState(seed)
     n = cv2.GaussianBlur(rng.normal(0, 1, (h // 3 + 1, w // 3 + 1)).astype(np.float32), (0, 0), 1.0)
-    n = cv2.resize(n, (w, h))[..., None]
+    n = cv2.resize(n, (out.shape[1], out.shape[0]))[..., None]
     out[..., :3] *= (1 + 0.025 * n)
     if rule:
         for y in range(160, h - 40, 64):
-            out[y:y + 2, 60:w - 60, :3] = out[y:y + 2, 60:w - 60, :3] * 0.0 + fl(RULE) * out[y:y + 2, 60:w - 60, 3:4]
+            ya, yb, xa, xb = int(y * K), int((y + 2) * K), int(60 * K), int((w - 60) * K)
+            out[ya:yb, xa:xb, :3] = fl(RULE) * out[ya:yb, xa:xb, 3:4]
     return out
 
 
 def chip(s, size=40, fg=INK, bg=GOLD, padx=26, pady=12, r=None):
     """Pill label sprite."""
     tx = text(s, size, fg)
-    h, w = tx.shape[:2]
-    S_ = surf(w + 2 * padx, h + 2 * pady)
-    rrect(S_, 0, 0, S_.shape[1] - 1, S_.shape[0] - 1, r or (h + 2 * pady) // 2, bg)
+    h, w = dh(tx), dw(tx)
+    cw_, ch_ = int(w + 2 * padx), int(h + 2 * pady)
+    S_ = surf(cw_, ch_)
+    rrect(S_, 0, 0, cw_ - 1, ch_ - 1, r or (h + 2 * pady) // 2, bg)
     out = to_f(S_)
     return paste(out, tx, padx, pady)
 
@@ -736,19 +833,19 @@ def stamp(s, size=110, col=CRIMSON, sub=None):
     """Rubber stamp: double outline + text, slightly worn."""
     tx = text(s, size, col)
     st = text(sub, int(size * 0.42), col) if sub else None
-    h = tx.shape[0] + (st.shape[0] if st is not None else 0) + 40
-    w = max(tx.shape[1], st.shape[1] if st is not None else 0) + 70
+    h = int(dh(tx) + (dh(st) if st is not None else 0) + 40)
+    w = int(max(dw(tx), dw(st) if st is not None else 0) + 70)
     S_ = surf(w, h)
     rrect(S_, 4, 4, w - 5, h - 5, 22, col, th=9)
     rrect(S_, 18, 18, w - 19, h - 19, 14, col, th=3)
     out = to_f(S_)
-    paste(out, tx, (w - tx.shape[1]) // 2, 18)
+    paste(out, tx, (w - dw(tx)) // 2, 18)
     if st is not None:
-        paste(out, st, (w - st.shape[1]) // 2, 18 + tx.shape[0] - 18)
+        paste(out, st, (w - dw(st)) // 2, 18 + dh(tx) - 18)
     rng = np.random.RandomState(len(s))
-    worn = cv2.resize((rng.uniform(0, 1, (h // 6 + 1, w // 6 + 1)) > 0.18).astype(np.float32), (w, h),
-                      interpolation=cv2.INTER_NEAREST)
-    worn = cv2.GaussianBlur(worn, (0, 0), 1.2)[..., None]
+    worn = cv2.resize((rng.uniform(0, 1, (h // 6 + 1, w // 6 + 1)) > 0.18).astype(np.float32),
+                      (out.shape[1], out.shape[0]), interpolation=cv2.INTER_NEAREST)
+    worn = cv2.GaussianBlur(worn, (0, 0), 1.2 * K)[..., None]
     return out * (0.25 + 0.75 * worn)
 
 
@@ -756,7 +853,10 @@ def stamp(s, size=110, col=CRIMSON, sub=None):
 _PHOTO = {}
 
 
-def load_photo(path, max_side=2600):
+def load_photo(path, max_side=None):
+    """Graded photo as uint8 RGB (cached; 3 at 4K, 7 at 1080p).  max_side follows the output
+    size (2600 px at 1080p, up to the full 3840-px thumbnails at 4K)."""
+    max_side = max_side or int(2600 * K)
     if path not in _PHOTO:
         im = cv2.imread(path, cv2.IMREAD_COLOR)
         if im is None:
@@ -770,14 +870,15 @@ def load_photo(path, max_side=2600):
         g = im @ np.array([0.299, 0.587, 0.114], np.float32)
         im = im * 0.88 + g[..., None] * 0.12
         im = np.clip((im - 0.5) * 1.05 + 0.5, 0, 1) * np.array([1.02, 1.0, 0.95], np.float32)
-        if len(_PHOTO) > 6:
+        while len(_PHOTO) > (2 if K > 1 else 6):
             _PHOTO.pop(next(iter(_PHOTO)))
-        _PHOTO[path] = np.ascontiguousarray(im)
+        _PHOTO[path] = to_u8(im) if K > 1 else np.ascontiguousarray(im)   # uint8 at 4K: 4x less RAM
     return _PHOTO[path]
 
 
 def ken_burns(img, t, T, move="in", focus=(0.5, 0.5), amount=0.12):
-    """Cover-fit photo with slow zoom/pan -> (H, W, 3)."""
+    """Cover-fit photo (uint8 or float RGB) with slow zoom/pan -> float (OH, OW, 3)."""
+    W, H = OW, OH                                   # noqa: N806 - output pixels here
     ih, iw = img.shape[:2]
     s0 = max(W / iw, H / ih)
     g = glide(t / max(T, 0.1))
@@ -795,7 +896,8 @@ def ken_burns(img, t, T, move="in", focus=(0.5, 0.5), amount=0.12):
     tx = min(0, max(W - iw * s, tx))
     ty = min(0, max(H - ih * s, ty))
     M = np.float64([[s, 0, tx], [0, s, ty]])
-    return cv2.warpAffine(img, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    out = cv2.warpAffine(img, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    return out.astype(np.float32) * (1 / 255.0) if out.dtype == np.uint8 else out
 
 
 class ClipReader:
@@ -832,7 +934,8 @@ class ClipReader:
             self.last = fr
         if self.last is None:
             return None
-        return cv2.cvtColor(self.last, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        rgb = cv2.cvtColor(self.last, cv2.COLOR_BGR2RGB)
+        return rgb if K > 1 else rgb.astype(np.float32) / 255.0   # 4K: uint8, ken_burns converts
 
 
 # ====================================================================== scene context
@@ -954,11 +1057,11 @@ def _word_layout(lines, size, max_w):
     y0 = SAFE * 0.50 - (len(rows) - 1) * lh / 2
     out = []
     for r, (ws, sps) in enumerate(rows):
-        tw = sum(s.shape[1] for s in sps) + gap * (len(sps) - 1)
+        tw = sum(dw(s) for s in sps) + gap * (len(sps) - 1)
         x = W / 2 - tw / 2
         for w, s in zip(ws, sps):
-            out.append((w, s, x + s.shape[1] / 2, y0 + r * lh, k))
-            x += s.shape[1] + gap
+            out.append((w, s, x + dw(s) / 2, y0 + r * lh, k))
+            x += dw(s) + gap
             k += 1
     return out
 
@@ -993,16 +1096,16 @@ def R_statement(c):
         s_ = (0.8 + 0.2 * a) * pulse
         blit(img, spr, W / 2 + (x - W / 2) * pulse, SAFE * 0.5 + (y - SAFE * 0.5) * pulse, s=s_,
              alpha=clamp01(a), cam=cam)
-        boxes[k] = (x, y, spr.shape[1], spr.shape[0])
+        boxes[k] = (x, y, dw(spr), dh(spr))
     if p.get("strike"):
         t0 = c.cue("strike", p.get("strike_at", 0.45))
         g = sm((c.t - t0) / 0.35)
         for w, sp, x, y, k in lay:
             if p["strike"] in w and k in boxes and g > 0:
-                bw = sp.shape[1] * g
-                s_ = surf(max(2, int(bw)), 16)
-                rrect(s_, 0, 0, s_.shape[1] - 1, 15, 6, CRIMSON)
-                blit(img, to_f(s_), x - sp.shape[1] / 2 + 8, y + size * 0.05, anchor=(0, 0.5), rot=-2, cam=cam)
+                bw = max(2, int(dw(sp) * g))
+                s_ = surf(bw, 16)
+                rrect(s_, 0, 0, bw - 1, 15, 6, CRIMSON)
+                blit(img, to_f(s_), x - dw(sp) / 2 + 8, y + size * 0.05, anchor=(0, 0.5), rot=-2, cam=cam)
     if p.get("pulse"):
         _ecg(img, c.t)
     if p.get("stamp"):
@@ -1024,7 +1127,7 @@ def _ecg(img, t):
     for i in range(n - 1):
         if xs[i] < head:
             line(s_, (xs[i], ys[i]), (xs[i + 1], ys[i + 1]), CRIMSON, 4, a=int(255 * clamp01(1 - (head - xs[i]) / 900)))
-    _over(img, 0, 0, W, H, s_, 1.0, "over")
+    _over(img, 0, 0, OW, OH, s_, 1.0, "over")
 
 
 def _stamp_in(img, c, t0, s, sub, x, y, rot=-12, size=110):
@@ -1053,7 +1156,7 @@ def R_numbered(c):
     circle(d, (150, 150), 116, mix(GOLD, CREAM, 0.25), th=3)
     disc = to_f(d)
     num = text(p.get("num", "१"), 170, INK)
-    paste(disc, num, 150 - num.shape[1] // 2, 150 - num.shape[0] // 2 + 6)
+    paste(disc, num, 150 - dw(num) // 2, 150 - dh(num) // 2 + 6)
     disc, ox, oy = with_shadow(disc, 14, 0.5, 8, 14)
     blit(img, disc, 390, SAFE * 0.48, s=0.6 + 0.4 * a, rot=-8 * (1 - clamp01(a)), alpha=clamp01(a * 1.5), cam=cam)
     x0 = 620
@@ -1102,7 +1205,7 @@ def _doc_sprite(title, lines, kicker, size=46, width=1280):
         for wl in wrap(ln, size, width - 200, bold=False) or [""]:
             sp = text(wl, size, TEXT, bold=False)
             paste(card, sp, 110, y)
-            boxes.append((k, 104, y + 4, sp.shape[1] + 12, lh - 10))
+            boxes.append((k, 104, y + 4, dw(sp) + 12, lh - 10))
             y += lh
         y += 10
         src_line += 1
@@ -1120,8 +1223,9 @@ def _hl_sprite(w, h, p, col):
     s_ = surf(w, h)
     rrect(s_, 0, 4, w - 1, h - 4, 10, col)
     m = to_f(s_)
-    edge = int(w * p)
-    ramp = np.clip((edge - np.arange(w)) / 18.0, 0, 1).astype(np.float32)
+    wp = m.shape[1]
+    edge = int(wp * p)
+    ramp = np.clip((edge - np.arange(wp)) / (18.0 * K), 0, 1).astype(np.float32)
     m *= ramp[None, :, None]
     # multiply-mode sprite: rgb = 1 - a*(1-col) expressed as premult (col*a) and a
     a = m[..., 3:4] * 0.62
@@ -1148,8 +1252,8 @@ def R_news_highlight(c):
             meta = None                       # capture found none of the phrases: use the drawn card
     if meta:
         im = cv2.cvtColor(cv2.imread(cap[0], cv2.IMREAD_UNCHANGED), cv2.COLOR_BGRA2RGBA)
-        k = 1500 / im.shape[1]
-        im = cv2.resize(im, (1500, int(im.shape[0] * k)), interpolation=cv2.INTER_AREA)
+        k = 1500 / im.shape[1]                                   # design units per capture px
+        im = cv2.resize(im, (int(1500 * K), int(im.shape[0] * k * K)), interpolation=cv2.INTER_AREA)
         card = premult(im)
         boxes = [(i, b["x"] * k - 6, b["y"] * k - 4, b["w"] * k + 12, b["h"] * k + 8)
                  for i, b in enumerate(meta.get("boxes", [])[:3])]
@@ -1159,19 +1263,20 @@ def R_news_highlight(c):
         want = set(p.get("hl", [0]))
         boxes = [b for b in boxes if b[0] in want]
         src = p.get("source", "")
-    ch, cw = card.shape[:2]
+    ch, cw = card.shape[:2]                                      # sprite px (density K)
+    chd, cwd = ch / K, cw / K                                    # design units
     disp_w = p.get("width", 1100)
     # camera: overview -> push to the first highlight
     g = glide((c.t - 0.15 * c.T) / (0.5 * c.T))
     if boxes:
-        bx = np.mean([b[1] + b[3] / 2 for b in boxes]) / cw
-        by = np.mean([b[2] + b[4] / 2 for b in boxes]) / ch
+        bx = np.mean([b[1] + b[3] / 2 for b in boxes]) / cwd
+        by = np.mean([b[2] + b[4] / 2 for b in boxes]) / chd
     else:
         bx, by = 0.5, 0.4
-    sc = disp_w / cw
+    sc = disp_w / cwd
     cx0, cy0 = W * 0.5, SAFE * 0.52
     z = lerp(1.0, p.get("zoom", 1.55), g)
-    fx, fy = cx0 + (bx - 0.5) * cw * sc, cy0 + (by - 0.5) * ch * sc
+    fx, fy = cx0 + (bx - 0.5) * cwd * sc, cy0 + (by - 0.5) * chd * sc
     cam = Cam(z, fx, fy, (W / 2 - fx) * g, (SAFE * 0.5 - fy) * g)
     rx, ry = lerp(14, 6, g), lerp(-10, -4, g)
     Hm = plane(cw, ch, cx0, cy0 + 20 * (1 - sm(c.t / 0.5)), disp_w, rx, ry, -2, cam=cam)
@@ -1185,7 +1290,7 @@ def R_news_highlight(c):
         pr = sm((c.t - t_hl - 0.45 * k) / 0.55)
         if pr > 0:
             hs = _hl_sprite(w, h, pr, hl_col)
-            blit_H(img, hs, Hm @ T(x, y), mode="mul" if hl_col == YELLOW else "over",
+            blit_H(img, hs, Hm @ TK(x, y), mode="mul" if hl_col == YELLOW else "over",
                    alpha=1.0 if hl_col == YELLOW else 0.45)
     if p.get("badge"):
         _stamp_in(img, c, c.cue("badge", p.get("badge_at", 0.7)), p["badge"], p.get("badge_sub"), W * 0.8,
@@ -1197,6 +1302,8 @@ def R_news_highlight(c):
 
 @functools.lru_cache(maxsize=8)
 def _card_shadow(cw, ch, k=8):
+    """Soft card shadow for a cw x ch px sprite (grid scaled with K: same softness at 4K)."""
+    k = max(1, int(round(k * K)))
     w, h = cw // k, ch // k
     a = np.zeros((h + 20, w + 20), np.float32)
     a[10:10 + h, 10:10 + w] = 1
@@ -1226,18 +1333,18 @@ def R_keyword_spotlight(c):
     spotlight(img, W / 2, SAFE * 0.48, 560, 400, 0.62, 0.12)
     dust(img, c.t, seed=c.i, op=0.12, col=GOLD)
     # beam
-    beam = _beam()
-    _over(img, 0, 0, W, H, beam, 0.6 + 0.1 * math.sin(c.t * 3), "add")
+    beam = cv2.resize(_beam(), (OW, OH))
+    _over(img, 0, 0, OW, OH, beam, 0.6 + 0.1 * math.sin(c.t * 3), "add")
     # chip row of retired words
     done = list(range(min(cur, n)))
     if done:
         sps = [chip(kws[k][0], 40, CREAM, mix(CRIMSON, INK, 0.25)) for k in done]
-        tot = sum(s.shape[1] for s in sps) + 20 * (len(sps) - 1)
+        tot = sum(dw(s) for s in sps) + 20 * (len(sps) - 1)
         x = W / 2 - tot / 2
         for k, s in zip(done, sps):
             a = sm((c.t - (k + 1) * slot) / 0.3)
-            blit(img, s, x + s.shape[1] / 2, 90 + 30 * (1 - a), alpha=a, cam=cam, depth=0.8)
-            x += s.shape[1] + 20
+            blit(img, s, x + dw(s) / 2, 90 + 30 * (1 - a), alpha=a, cam=cam, depth=0.8)
+            x += dw(s) + 20
     if cur < n:
         jp, gl = kws[cur]
         a = back(lt / 0.35)
@@ -1246,25 +1353,25 @@ def R_keyword_spotlight(c):
         blit(img, big, W / 2, y, s=0.75 + 0.25 * a, alpha=clamp01(a * 1.4), cam=cam)
         u = sm((lt - 0.25) / 0.45)
         if u > 0:
-            uw = int(big.shape[1] * 0.92 * u)
+            uw = int(dw(big) * 0.92 * u)
             us = surf(max(4, uw) + 60, 80)
             rrect(us, 30, 30, 30 + max(4, uw), 46, 8, CRIMSON)
             uf = to_f(us)
-            glow = cv2.GaussianBlur(uf, (0, 0), 14) * 1.6
-            blit(img, glow, W / 2 - big.shape[1] * 0.46 - 30, y + big.shape[0] * 0.42, anchor=(0, 0.5), mode="add",
+            glow = cv2.GaussianBlur(uf, (0, 0), 14 * K) * 1.6
+            blit(img, glow, W / 2 - dw(big) * 0.46 - 30, y + dh(big) * 0.42, anchor=(0, 0.5), mode="add",
                  cam=cam)
-            blit(img, uf, W / 2 - big.shape[1] * 0.46 - 30, y + big.shape[0] * 0.42, anchor=(0, 0.5), cam=cam)
+            blit(img, uf, W / 2 - dw(big) * 0.46 - 30, y + dh(big) * 0.42, anchor=(0, 0.5), cam=cam)
         ga = sm((lt - 0.45) / 0.35)
-        blit(img, text("= " + gl, 70, GOLD, shadow=4), W / 2, y + big.shape[0] * 0.78, alpha=ga, cam=cam)
+        blit(img, text("= " + gl, 70, GOLD, shadow=4), W / 2, y + dh(big) * 0.78, alpha=ga, cam=cam)
     else:
         lt2 = c.t - end_seq
         sps = [text(k[0], 92, CREAM, shadow=4) for k in kws]
-        tot = sum(s.shape[1] for s in sps) + 60 * (n - 1)
+        tot = sum(dw(s) for s in sps) + 60 * (n - 1)
         x = W / 2 - tot / 2
         for k, s in enumerate(sps):
             a = back((lt2 - 0.05 * k) / 0.3)
-            blit(img, s, x + s.shape[1] / 2, SAFE * 0.38, s=0.8 + 0.2 * a, alpha=clamp01(a), cam=cam)
-            x += s.shape[1] + 60
+            blit(img, s, x + dw(s) / 2, SAFE * 0.38, s=0.8 + 0.2 * a, alpha=clamp01(a), cam=cam)
+            x += dw(s) + 60
         _stamp_in(img, c, end_seq + 0.35, p.get("badge", "80% उत्तर यहीं!"), None, W / 2, SAFE * 0.72, rot=-4,
                   size=96)
     return img
@@ -1272,11 +1379,12 @@ def R_keyword_spotlight(c):
 
 @functools.lru_cache(maxsize=1)
 def _beam():
+    """Light beam at quarter design res (resized to the output per frame: tiny cache at 4K)."""
     yy, xx = np.mgrid[0:H // 4, 0:W // 4].astype(np.float32) * 4
     half = 120 + (yy / SAFE) * 420
     m = np.clip(1 - np.abs(xx - W / 2) / half, 0, 1) ** 1.5 * np.clip(1 - yy / (SAFE * 1.05), 0, 1) * 0.09
-    m = cv2.resize(cv2.GaussianBlur(m, (0, 0), 6), (W, H))
-    out = np.zeros((H, W, 4), np.float32)
+    m = cv2.resize(cv2.GaussianBlur(m, (0, 0), 6), (W // 2, H // 2))
+    out = np.zeros((H // 2, W // 2, 4), np.float32)
     out[..., :3] = fl(mix(GOLD, CREAM, 0.6)) * m[..., None]
     out[..., 3] = m
     return out
@@ -1303,7 +1411,7 @@ def _omr_sheet(rows=10, cols=4, seed=0):
         paste(card, text(str(r + 1), 40, TEXT), 80, y - 34)
         for k in range(cols):
             lab = text(str(k + 1), 26, mix(CRIMSON, CREAM, 0.35), bold=False)
-            paste(card, lab, 250 + k * 130 - lab.shape[1] // 2, y - lab.shape[0] // 2)
+            paste(card, lab, 250 + k * 130 - dw(lab) // 2, y - dh(lab) // 2)
     return card
 
 
@@ -1323,11 +1431,11 @@ def _stopwatch(img, x, y, left, total=30, size=360, cam=None):
     # red remaining arc
     s_ = surf(size, size)
     cy = size * 0.56
-    cv2.ellipse(s_, (size // 2, int(cy)), (int(size * 0.27), int(size * 0.27)), -90, 0, -360 * frac, c4(CRIMSON),
-                int(size * 0.05), cv2.LINE_AA)
+    arc(s_, (size // 2, int(cy)), int(size * 0.27), 0, -360 * frac, CRIMSON, int(size * 0.05), rot=-90)
     blit(img, to_f(s_), x, y, cam=cam)
-    hand = surf(12, int(size * 0.26))
-    rrect(hand, 0, 0, 11, hand.shape[0] - 1, 5, YELLOW)
+    hh_ = int(size * 0.26)
+    hand = surf(12, hh_)
+    rrect(hand, 0, 0, 11, hh_ - 1, 5, YELLOW)
     blit(img, to_f(hand), x, y + (0.56 - 0.5) * size, rot=-360 * frac, anchor=(0.5, 1.0), cam=cam)
     num = text("%d" % math.ceil(left), int(size * 0.2), CREAM)
     blit(img, num, x, y + size * 0.16, cam=cam)
@@ -1357,12 +1465,11 @@ def R_omr_animation(c):
             break
         k = OMR_ANS[r]
         bx, by = 250 + k * 130, 200 + r * 84
-        blit_H(img, _bubble(26, sm(f)), Hm @ T(bx - 30, by - 30))
+        blit_H(img, _bubble(26, sm(f)), Hm @ TK(bx - 30, by - 30))
         if f < 1:
             pen_xy = (bx, by)
     if pen_xy:
-        q = Hm @ np.array([pen_xy[0], pen_xy[1], 1.0])
-        q = q[:2] / q[2]
+        q = to_design(Hm, *pen_xy)
         wig = 6 * math.sin(c.t * 40)
         blit(img, icon("pencil", 300), q[0] + 120 + wig, q[1] - 70, rot=-35, anchor=(0.92, 0.52))
     # right panel phases
@@ -1400,8 +1507,9 @@ def _cutoff(img, lt, PT, x0, cam, p):
     base_y, top_y = SAFE * 0.82, SAFE * 0.18
     bw = 130
     xs = [x0 - 200 + k * 200 for k in range(len(secs))]
-    panel = surf(760, int(base_y - top_y) + 150)
-    rrect(panel, 0, 0, panel.shape[1] - 1, panel.shape[0] - 1, 24, mix(INK, SHADOW, 0.4), 225)
+    ph_ = int(base_y - top_y) + 150
+    panel = surf(760, ph_)
+    rrect(panel, 0, 0, 759, ph_ - 1, 24, mix(INK, SHADOW, 0.4), 225)
     blit(img, to_f(panel), x0, (base_y + top_y) / 2 + 10, cam=cam)
     for k, (name, v) in enumerate(secs):
         g = sm((lt - 0.15 * k) / 0.8)
@@ -1561,9 +1669,9 @@ def _red_card(img, c, t0, x, y):
     rrect(s_, 14, 14, w - 15, h - 15, 18, mix(CRIMSON, CREAM, 0.3), th=4)
     card = to_f(s_)
     lab = text("RED", 110, CREAM)
-    paste(card, lab, (w - lab.shape[1]) // 2, 110)
+    paste(card, lab, (w - dw(lab)) // 2, 110)
     lab = text("CARD", 110, CREAM)
-    paste(card, lab, (w - lab.shape[1]) // 2, 240)
+    paste(card, lab, (w - dw(lab)) // 2, 240)
     card, _, _ = with_shadow(card, 18, 0.6, 12, 20)
     g = clamp01(dt / 0.18)
     sc = lerp(2.4, 1.0, g * g)
@@ -1605,11 +1713,12 @@ def _route_map(img, c, lt, x0, y0, cam):
                                             x0 + 20, y0 + 30, 860 * _card_shadow(mw, mh).shape[1] / mw, 22, -6, 0,
                                             cam=cam, depth=1.1), 0.7)
     blit_H(img, m, Hm)
-    pts = [(px * mw, py * mh) for px, py in ROUTE]
+    mwd, mhd = mw / K, mh / K                                   # design units
+    pts = [(px * mwd, py * mhd) for px, py in ROUTE]
     g = sm((lt - 0.3) / (c.T * 0.55))
     total = len(pts) - 1
     upto = g * total
-    s_ = surf(mw, mh)
+    s_ = surf(mwd, mhd)
     for k in range(total):
         if upto <= k:
             break
@@ -1626,8 +1735,7 @@ def _route_map(img, c, lt, x0, y0, cam):
                 circle(s_, (a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u), 6, CRIMSON)
     blit_H(img, to_f(s_), Hm)
     for k, ic in ((0, "train"), (RAIL_END, "walk"), (len(pts) - 1, "pin")):
-        q = Hm @ np.array([pts[k][0], pts[k][1], 1.0])
-        q = q[:2] / q[2]
+        q = to_design(Hm, *pts[k])
         a = back((lt - 0.2 - 0.6 * k / total * c.T * 0.5) / 0.3)
         blit(img, icon(ic, 110), q[0], q[1] - 50, alpha=clamp01(a), s=0.7 + 0.3 * clamp01(a))
     bt = c.cue("early", 0.62)
@@ -1685,12 +1793,12 @@ def _day_tile(i, state):
     out = to_f(s_)
     d, m, tag = DAYS[i]
     lab = text(WEEK[i] + " · " + m, 28, CREAM)
-    paste(out, lab, (w - lab.shape[1]) // 2, 6)
+    paste(out, lab, (w - dw(lab)) // 2, 6)
     num = text(d, 100, CREAM if exam else TEXT)
-    paste(out, num, (w - num.shape[1]) // 2, 60)
+    paste(out, num, (w - dw(num)) // 2, 60)
     if tag:
         tg = text(tag, 32, YELLOW if exam else CRIMSON)
-        paste(out, tg, (w - tg.shape[1]) // 2, 176)
+        paste(out, tg, (w - dw(tg)) // 2, 176)
     if state == "x":
         xs = surf(w, h)
         line(xs, (30, 70), (w - 30, h - 30), CRIMSON, 12, a=220)
@@ -1734,9 +1842,9 @@ def R_calendar_countdown(c):
             card = paper_card(520, 440, 40 + k).copy()
             paste(card, text(jp, 70, mix(TEXT, CREAM, 0.45)), 30, 20)
             nm = text(num, 190, CRIMSON)
-            paste(card, nm, (520 - nm.shape[1]) // 2, 90)
+            paste(card, nm, (520 - dw(nm)) // 2, 90)
             lb = text(lab, 60, TEXT)
-            paste(card, lb, (520 - lb.shape[1]) // 2, 320)
+            paste(card, lb, (520 - dw(lb)) // 2, 320)
             card, _, _ = with_shadow(card, 16, 0.6, 10, 16)
             blit(img, card, x, SAFE * 0.48, s=0.85 * (0.8 + 0.2 * a), rot=(-4 if k == 0 else 4), alpha=clamp01(a),
                  cam=cam)
@@ -1760,7 +1868,7 @@ def R_calendar_countdown(c):
             hgt = 20 + 200 * amp
             col = GOLD if k / n <= head else mix(SHADOW, CREAM, 0.25)
             rrect(s_, x - 9, SAFE * 0.42 - hgt / 2, x + 9, SAFE * 0.42 + hgt / 2, 8, col)
-        _over(img, 0, 0, W, H, s_, sm(c.t / 0.4), "over")
+        _over(img, 0, 0, OW, OH, s_, sm(c.t / 0.4), "over")
         mins = int(30 * head)
         blit(img, text("%d / 30 मिनेट" % mins, 64, CREAM, shadow=4), W * 0.63, SAFE * 0.12, cam=cam)
         # six day dots
@@ -1951,3 +2059,19 @@ def music_bed(dur, seed=4, bpm=72):
     out += air
     rms = np.sqrt((out ** 2).mean()) + 1e-9
     return out / rms * 0.25
+
+
+def set_res(res="1080p"):
+    """Switch output resolution ("1080p" | "4k") in this process and drop every cached sprite
+    (worker processes read DOC_RES from the environment at import)."""
+    global OW, OH, K
+    if res not in RES:
+        raise ValueError("res must be one of %s" % list(RES))
+    os.environ["DOC_RES"] = res
+    OW, OH = RES[res]
+    K = res_scale(OW)
+    for v in list(globals().values()):
+        if hasattr(v, "cache_clear"):
+            v.cache_clear()
+    _PHOTO.clear()
+    return OW, OH

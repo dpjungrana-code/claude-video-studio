@@ -13,12 +13,15 @@ Stages (run in order; each one resumes / reuses what is already on disk):
                -> <work>/jlpt_exam_final.mp4
 
   python projects/jlpt_exam/build_doc.py <stage> [--work DIR] [--build DIR] [--jobs N]
-        [--encoder auto|nvenc|vt|x264] [--limit SEC] [--force]
+        [--res 1080p|4k] [--encoder auto|nvenc|vt|x264] [--limit SEC] [--force]
 
 --work   folder holding starting.MOV / ending.MOV / the voiceover (default: this folder;
          Colab: /content/drive/MyDrive/claude_video_media/jlpt_exam).  Outputs land here.
 --build  scratch folder for segments (default <work>/build; Colab: /content/jlpt_build).
 --limit  quick test: only the first SEC seconds of each part.
+--res    1080p (default) or 4k = native 3840x2160: cards/text/photos drawn at 4K density, 4K
+         sources kept native (1080p sources upscaled with lanczos), NVENC 45 Mb/s VBR, output
+         <work>/jlpt_exam_final_4k.mp4.  `fetch --res 4k` upgrades photos to 3840-px thumbnails.
 Scene beats, media queries, levels and captions live in doc.json next to this file.
 """
 import argparse
@@ -46,7 +49,7 @@ from kit import align_text as AL                             # noqa: E402
 from kit.voice import chunk_captions                         # noqa: E402
 
 FPS = D.FPS
-W, H = D.W, D.H
+W, H = D.OW, D.OH              # OUTPUT pixels (1920x1080 or 3840x2160; set by --res / DOC_RES)
 SR = D.SR
 CFG = json.load(open(os.path.join(HERE, "doc.json"), encoding="utf-8"))
 SCRIPT = os.path.join(HERE, "script.txt")
@@ -400,6 +403,8 @@ def media_index(P):
     drop = [d.lower() for d in CFG.get("media_drop", [])]
     out = {}
     for k, files in man.items():
+        if not isinstance(files, list):              # manifest metadata (e.g. "_thumb_w")
+            continue
         keep = []
         for f in files:
             if any(d in f.lower() for d in drop):
@@ -428,7 +433,8 @@ def stage_fetch(a, P):
     if not a.no_capture:
         for k, v in CFG.get("captures", {}).items():
             plan[k] = dict(capture=v, n=1)
-    man = fetch_plan(plan, P.media, refresh=a.force)
+    man = fetch_plan(plan, P.media, refresh=a.force, thumb_w=3840 if a.res == "4k" else 1920)
+    man = {k: v for k, v in man.items() if isinstance(v, list)}
     n = sum(len(v) for v in man.values())
     print("media: %d files in %s (licenses: media/credits.txt)" % (n, P.media))
     empty = [k for k, v in man.items() if not v]
@@ -453,9 +459,32 @@ ENC = {
 }
 
 
+# Native 4K (3840x2160): NVENC VBR 45 Mb/s, peaks 60 Mb/s (YouTube re-encodes 4K uploads to
+# VP9/AV1, so a high-bitrate master keeps fine text and grain clean).  libx264 is the fallback.
+ENC_4K = {
+    "nvenc": dict(final=["-c:v", "h264_nvenc", "-preset", "p6", "-rc", "vbr", "-cq", "18", "-b:v", "45M",
+                         "-maxrate", "60M", "-bufsize", "90M"]),
+    "nvenc_legacy": dict(final=["-c:v", "h264_nvenc", "-preset", "slow", "-cq", "18", "-b:v", "45M",
+                                "-maxrate", "60M", "-bufsize", "90M"]),
+    "vt": dict(seg=["-c:v", "h264_videotoolbox", "-b:v", "80M", "-profile:v", "high", "-allow_sw", "1"],
+               final=["-c:v", "h264_videotoolbox", "-b:v", "45M", "-maxrate", "60M", "-bufsize", "90M",
+                      "-profile:v", "high", "-allow_sw", "1"]),
+}
+
+
+def enc_args(name, kind):
+    """Encoder flags for 'seg' (intermediate) or 'final' at the current output resolution."""
+    if W > 1920:
+        v = ENC_4K.get(name, {}).get(kind)
+        if v:
+            return v
+    return ENC[name][kind]
+
+
 def _enc_ok(args):
-    r = subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=24", "-frames:v", "8"]
-                       + args + ["-pix_fmt", "yuv420p", "-f", "null", "-"], capture_output=True, text=True)
+    size = "%dx%d" % (W, H) if W > 1920 else "640x360"           # 4K: prove the GPU takes 3840x2160
+    r = subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=%s:r=24" % size, "-frames:v",
+                        "8"] + args + ["-pix_fmt", "yuv420p", "-f", "null", "-"], capture_output=True, text=True)
     return r.returncode == 0
 
 
@@ -467,7 +496,7 @@ def pick_encoder(pref="auto"):
     if platform.system() != "Darwin":
         order = [o for o in order if o != "vt"]
     for name in order:
-        if _enc_ok(ENC[name]["final"]) and _enc_ok(ENC[name]["seg"]):
+        if _enc_ok(enc_args(name, "final")) and _enc_ok(enc_args(name, "seg")):
             return name
     return "x264"
 
@@ -503,7 +532,7 @@ def _cap_alpha(c, t):
 
 def _encoder_proc(out, enc, n_hint=None):
     cmd = [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "%dx%d" % (W, H),
-           "-r", str(FPS), "-i", "-"] + ENC[enc]["seg"] + ["-pix_fmt", "yuv420p", "-r", str(FPS), "-an", out]
+           "-r", str(FPS), "-i", "-"] + enc_args(enc, "seg") + ["-pix_fmt", "yuv420p", "-r", str(FPS), "-an", out]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -557,9 +586,11 @@ def _faces(rgb):
     if "c" not in _FACE:
         _FACE["c"] = cv2.CascadeClassifier(os.path.join(cv2.data.haarcascades,
                                                         "haarcascade_frontalface_default.xml"))
-    g = cv2.cvtColor(cv2.resize(rgb, (W // 3, H // 3)), cv2.COLOR_RGB2GRAY)
+    k = rgb.shape[1] / 640.0                       # detect at 640x360 whatever the output size
+    g = cv2.cvtColor(cv2.resize(rgb, (640, int(rgb.shape[0] / k)), interpolation=cv2.INTER_AREA),
+                     cv2.COLOR_RGB2GRAY)
     fs = _FACE["c"].detectMultiScale(g, 1.1, 5, minSize=(40, 40))
-    return [(x * 3, y * 3, (x + w) * 3, (y + h) * 3) for x, y, w, h in fs]
+    return [(x * k, y * k, (x + w) * k, (y + h) * k) for x, y, w, h in fs]
 
 
 def _overlap(a, b):
@@ -592,14 +623,12 @@ def _aroll_frames(job):
         if c:
             key = (c["t0"], c["text"])
             if key not in ypos:
-                box = D.caption_box(c["text"], D.CAP_Y, size)
+                box = D.caption_box(c["text"], D.CAP_Y, size, px=True)
                 hit = any(_overlap(box, fb) > 0.12 for fb in _faces(u8))
                 ypos[key] = 0.12 if hit else D.CAP_Y
                 if hit:
                     print("  caption moved to top (face below): %.1fs %s" % (t, c["text"]), flush=True)
-            img = u8.astype(np.float32) * (1 / 255.0)
-            D.burn_caption(img, c["text"], _cap_alpha(c, t), ypos[key], size)
-            u8 = D.to_u8(img)
+            D.burn_caption_u8(u8, c["text"], _cap_alpha(c, t), ypos[key], size)   # caption band only
         yield u8
     p.stdout.close()
     p.wait()
@@ -740,17 +769,51 @@ def _jobs(TL, P, enc):
                        caps=p["caps"], cost=p["n"] / FPS * 0.06)
             jobs.append(job)
     for j in jobs:
+        j["res"] = "%dx%d" % (W, H)
         j["hash"] = _job_hash(j)
-        j["out"] = os.path.join(P.build, "seg", j["name"] + ".mp4")
+        j["out"] = os.path.join(P.build, _seg_dir(), j["name"] + ".mp4")
         j["enc"] = enc
-    os.makedirs(os.path.join(P.build, "seg"), exist_ok=True)
+    os.makedirs(os.path.join(P.build, _seg_dir()), exist_ok=True)
     return jobs
+
+
+def _seg_dir():
+    return "seg" if W <= 1920 else "seg_4k"        # 1080p and 4K segments never overwrite each other
+
+
+def _pool(a):
+    """Process pool sized for RAM: at 4K each worker recycles after a few segments so sprite /
+    photo caches (and 100 MB float frames) never pile up."""
+    kw = dict(max_workers=a.jobs, initializer=_init, initargs=(a._media,))
+    if W > 1920 and sys.version_info >= (3, 11):
+        kw["max_tasks_per_child"] = 4
+    return ProcessPoolExecutor(**kw)
+
+
+def _src_size(path):
+    r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=width,height:stream_side_data=rotation", "-of", "json", path],
+                       capture_output=True, text=True)
+    try:
+        st = json.loads(r.stdout)["streams"][0]
+        w, h = st["width"], st["height"]
+        rot = abs(int(next((d.get("rotation", 0) for d in st.get("side_data_list", [])), 0)))
+        return (h, w) if rot in (90, 270) else (w, h)
+    except (KeyError, IndexError, ValueError):
+        return None
 
 
 def stage_render(a, P):
     TL = build_timeline(P, a.limit)
     enc = pick_encoder(a.encoder)
-    print("encoder:", enc, " jobs:", a.jobs)
+    print("output %dx%d  encoder: %s  jobs: %d" % (W, H, enc, a.jobs))
+    for p in TL["parts"]:
+        if p["video"]:
+            sz = _src_size(p["src"])
+            if sz:
+                how = ("native" if sz == (W, H) else "downscaled (lanczos)" if sz[0] >= W and sz[1] >= H
+                       else "upscaled (lanczos)")
+                print("  %-6s source %dx%d -> %dx%d %s" % (p["role"], sz[0], sz[1], W, H, how))
     media = media_index(P)
     jobs = _jobs(TL, P, enc)
     todo = [j for j in jobs if a.force or not (os.path.exists(j["out"]) and os.path.exists(j["out"] + ".ok")
@@ -759,7 +822,8 @@ def stage_render(a, P):
     t0 = time.time()
     if todo:
         todo.sort(key=lambda j: -j["cost"])                         # long A-roll parts first
-        with ProcessPoolExecutor(max_workers=a.jobs, initializer=_init, initargs=(media,)) as ex:
+        a._media = media
+        with _pool(a) as ex:
             futs = [ex.submit(run_job, j) for j in todo]
             for k, fu in enumerate(as_completed(futs)):
                 name, dt, used = fu.result()
@@ -771,7 +835,7 @@ def stage_render(a, P):
     mids = [j for j in jobs if j["kind"] == "doc"]
     lst = os.path.join(P.build, "middle.txt")
     open(lst, "w").write("".join("file '%s'\n" % j["out"] for j in mids))
-    mid_mp4 = os.path.join(P.build, "middle.mp4")
+    mid_mp4 = os.path.join(P.build, "middle.mp4" if W <= 1920 else "middle_4k.mp4")
     subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", mid_mp4],
                    check=True)
     seg = {j["name"]: j["out"] for j in jobs}
@@ -791,7 +855,7 @@ def stage_render(a, P):
         cmd += ["-i", i]
     cmd += ["-i", mix, "-filter_complex", fc, "-map", "[v]", "-map", "3:a"]
     for attempt in (enc, "x264"):
-        r = subprocess.run(cmd + ENC[attempt]["final"] + ["-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac",
+        r = subprocess.run(cmd + enc_args(attempt, "final") + ["-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac",
                                                           "-b:a", "192k", "-ar", "48000", "-shortest",
                                                           "-movflags", "+faststart", tmp])
         if r.returncode == 0:
@@ -799,7 +863,9 @@ def stage_render(a, P):
         print("final encode with %s failed, retrying with libx264" % attempt)
     else:
         sys.exit("final encode failed")
-    out = P.final if not a.limit else P.final.replace(".mp4", "_test%ds.mp4" % a.limit)
+    out = P.final if W <= 1920 else P.final.replace(".mp4", "_4k.mp4")
+    if a.limit:
+        out = out.replace(".mp4", "_test%gs.mp4" % a.limit)
     shutil.move(tmp, out)
     d = probe_dur(out)
     print("\nDONE %s  (%.1fs, %.1f MB, %.0fs wall)" % (out, d, os.path.getsize(out) / 1e6, time.time() - t0))
@@ -826,15 +892,13 @@ def _still(job):
     else:
         t = job["t_in"] + job["at"]
         raw = subprocess.run([FFMPEG, "-v", "error", "-ss", "%.2f" % t, "-i", job["src"], "-frames:v", "1", "-vf",
-                              "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d" % (W, H, W, H),
+                              "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,crop=%d:%d" % (W, H, W, H),
                               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
         u8 = np.frombuffer(raw, np.uint8)[:W * H * 3].reshape(H, W, 3) if len(raw) >= W * H * 3 else \
             np.zeros((H, W, 3), np.uint8)
         c = _cap_at(job["caps"], job["at"])
         if c:
-            img = u8.astype(np.float32) / 255
-            D.burn_caption(img, c["text"], 1.0, D.CAP_Y, CFG["captions"].get("size", 70))
-            u8 = D.to_u8(img)
+            u8 = D.burn_caption_u8(u8.copy(), c["text"], 1.0, D.CAP_Y, CFG["captions"].get("size", 70))
         lab = "%s %.1fs" % (job["name"], job["at"])
     return lab, cv2.resize(u8, (384, 216), interpolation=cv2.INTER_AREA), u8 if job.get("keep") else None
 
@@ -854,7 +918,8 @@ def stage_preview(a, P):
                 jobs.append(dict(kind="aroll", name=p["role"], src=p["src"], t_in=p["t_in"], at=p["n"] / FPS * fr,
                                  caps=p["caps"]))
     t0 = time.time()
-    with ProcessPoolExecutor(max_workers=a.jobs, initializer=_init, initargs=(media,)) as ex:
+    a._media = media
+    with _pool(a) as ex:
         res = list(ex.map(_still, jobs))
     tiles = []
     sd = os.path.join(P.build, "stills")
@@ -876,12 +941,50 @@ def stage_preview(a, P):
 
 
 # ====================================================================== cli
+def set_res(res):
+    """Output resolution for this process and every worker (DOC_RES is inherited)."""
+    global W, H
+    W, H = D.set_res(res)
+
+
+def _avail_gb():
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 2 ** 30
+    except ImportError:
+        pass
+    try:                                                     # Linux / Colab
+        for ln in open("/proc/meminfo"):
+            if ln.startswith("MemAvailable:"):
+                return int(ln.split()[1]) / 2 ** 20
+    except OSError:
+        pass
+    try:                                                     # macOS: total RAM, assume half is free
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2 ** 30 * 0.5
+    except (ValueError, OSError):
+        return 8.0
+
+
+def safe_jobs(req, res):
+    """All cores by default, but never more workers than free RAM holds (measured peak RSS of a
+    worker with every scene type cached: ~0.9 GB at 1080p, ~2.0 GB at 4K; +25 % headroom)."""
+    per = 2.5 if res == "4k" else 1.1
+    cpu = os.cpu_count() or 4
+    mem_cap = max(1, int((_avail_gb() - 1.5) / per))
+    n = min(req or cpu, mem_cap)
+    if req and n < req:
+        print("--jobs %d -> %d: %.1f GB free RAM at %s (~%.1f GB per worker)" % (req, n, _avail_gb(), res, per))
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=["transcribe", "align", "fetch", "plan", "preview", "render", "all"])
     ap.add_argument("--work", default=os.environ.get("JLPT_WORK", HERE))
     ap.add_argument("--build", default=os.environ.get("JLPT_BUILD"))
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    ap.add_argument("--jobs", type=int, default=None, help="worker processes (default: all cores, "
+                    "capped by free RAM: ~1 GB/worker at 1080p, ~2.5 GB/worker at 4K)")
+    ap.add_argument("--res", default=os.environ.get("DOC_RES", "1080p"), choices=sorted(D.RES))
     ap.add_argument("--encoder", default="auto", choices=["auto", "nvenc", "vt", "x264"])
     ap.add_argument("--engine", default="auto", choices=["auto", "faster-whisper", "whisper.cpp"])
     ap.add_argument("--limit", type=float, default=None, help="test: first SEC seconds of each part")
@@ -889,6 +992,8 @@ def main():
     ap.add_argument("--no-capture", action="store_true", help="fetch: skip Playwright page captures")
     ap.add_argument("--stills", action="store_true", help="preview: also save full-size JPG stills")
     a = ap.parse_args()
+    set_res(a.res)
+    a.jobs = safe_jobs(a.jobs, a.res)
     P = Paths(a.work, a.build)
     stages = ["transcribe", "fetch", "preview", "render"] if a.stage == "all" else [a.stage]
     for s in stages:
