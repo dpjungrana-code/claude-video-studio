@@ -262,14 +262,21 @@ def _aligned(P, role):
     return json.load(open(p, encoding="utf-8"))
 
 
-def _trim(words, dur, auto, pad_in=0.45, pad_out=0.7, min_lead=1.2):
+def _trim(words, dur, auto, asr=None, pad_in=0.45, pad_out=0.7, min_lead=1.2):
+    """Cut long silence at the head/tail.  Uses whichever is wider: the script words or the
+    ASR words, so ad-libs that are not in the script are never cut off."""
     sp = [w for w in words if w.get("spoken", True)]
     t_in, t_out = 0.0, dur
     if auto and sp:
-        if sp[0]["t0"] > min_lead:
-            t_in = max(0.0, sp[0]["t0"] - pad_in)
-        if dur - sp[-1]["t1"] > min_lead + 0.5:
-            t_out = min(dur, sp[-1]["t1"] + pad_out)
+        first, last = sp[0]["t0"], sp[-1]["t1"]
+        if asr:
+            clean = AL.dehallucinate(asr)
+            if clean:
+                first, last = min(first, clean[0][1]), max(last, clean[-1][2])
+        if first > min_lead:
+            t_in = max(0.0, first - pad_in)
+        if dur - last > min_lead + 0.5:
+            t_out = min(dur, last + pad_out)
     return t_in, t_out
 
 
@@ -281,7 +288,7 @@ def build_timeline(P, limit=None, verbose=True):
         al = _aligned(P, role)
         dur = probe_dur(src[role])
         tr = CFG.get("trim", {}).get(role)
-        t_in, t_out = _trim(al["words"], dur, CFG.get("auto_trim", True))
+        t_in, t_out = _trim(al["words"], dur, CFG.get("auto_trim", True), _asr(P, role))
         if tr:
             t_in = tr[0] if tr[0] is not None else t_in
             t_out = tr[1] if len(tr) > 1 and tr[1] is not None else t_out

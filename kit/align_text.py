@@ -115,11 +115,30 @@ def load_asr(path):
     return [(x["w"].strip(), float(x["t0"]), float(x["t1"])) for x in d if x["w"].strip()]
 
 
+_STUTTER = re.compile(r"(.{2,6})\1{2,}")
+
+
 def dehallucinate(ws):
-    """Drop whisper loop output: a word repeated >= 2 times in its previous 8 words."""
+    """Drop whisper loop / garbage output:
+    - runs of >= 3 consecutive words with the same start time (whisper.cpp replays a phrase
+      at one timestamp when it loops; the real take follows with proper times),
+    - tokens with a syllable stuttering 3+ times ("डिस्क्रिप्ट्रिप्ट्रिप्ट...") or > 24 chars,
+    - a word repeated >= 2 times in its previous 8 words."""
+    keep = [True] * len(ws)
+    i = 0
+    while i < len(ws):
+        j = i
+        while j + 1 < len(ws) and abs(ws[j + 1][1] - ws[i][1]) < 1e-3:
+            j += 1
+        if j - i + 1 >= 3:
+            for k in range(i, j + 1):
+                keep[k] = False
+        i = j + 1
     out = []
     for i, w in enumerate(ws):
-        win = [x[0] for x in ws[max(0, i - 8):i]]
+        if not keep[i] or len(w[0]) > 24 or _STUTTER.search(w[0]):
+            continue
+        win = [x[0] for x in out[-8:]]
         if win.count(w[0]) >= 2 and len(w[0]) > 2:
             continue
         out.append(w)
@@ -165,30 +184,42 @@ def _char_owner(sk):
     return "".join(sk), own
 
 
-def align(words, asr, min_word=0.06, max_gap_chars=6000):
-    """words: script_words()[0]; asr: [(w, t0, t1)] -> words with t0/t1/ok/spoken (copy)."""
+def align(words, asr, min_word=0.06, max_gap_chars=6000, min_q=0.5, outlier_s=2.5):
+    """words: script_words()[0]; asr: [(w, t0, t1)] -> words with t0/t1/ok/spoken (copy).
+
+    Matching keeps only solid anchors (exact skeleton words, or char-level hits covering
+    >= min_q of the word's skeleton), then removes anchors that contradict the speaking rate:
+    local outliers (> outlier_s off the running median), anchors that leave a gap too short
+    for the words between them, and sparse stray matches at either end.  Inside the spoken
+    span every script word is treated as spoken (the take follows the script), so ASR misses
+    only cost timing precision, never a caption."""
     words = [dict(w) for w in words]
     asr = dehallucinate(sorted(asr, key=lambda x: x[1]))
     sw = [skel(w["w"]) for w in words]
     aw = [skel(a[0]) for a in asr]
     hits = [[] for _ in words]                       # script word -> asr word indices
+    q = [0.0] * len(words)                           # matched fraction of the word's skeleton
     sm = difflib.SequenceMatcher(None, sw, aw, autojunk=False)
     for tag, i0, i1, j0, j1 in sm.get_opcodes():
         if tag == "equal":
             for k in range(i1 - i0):
                 if sw[i0 + k]:
                     hits[i0 + k].append(j0 + k)
+                    q[i0 + k] = 1.0
         elif tag == "replace":
             S, so = _char_owner(sw[i0:i1])
             T, to = _char_owner(aw[j0:j1])
             if len(S) * len(T) > max_gap_chars ** 2:
                 continue
+            cnt = {}
             for a, b in nw_align(S, T):
                 hits[i0 + so[a]].append(j0 + to[b])
-    for w, h in zip(words, hits):
+                cnt[i0 + so[a]] = cnt.get(i0 + so[a], 0) + 1
+            for k, c in cnt.items():
+                q[k] = c / max(1, len(sw[k]))
+    for k, (w, h) in enumerate(zip(words, hits)):
         h = sorted(set(h))
-        # reject isolated far-off char hits: keep the densest run of asr indices
-        if len(h) > 1:
+        if len(h) > 1:                               # keep the densest run of asr indices
             runs, cur = [], [h[0]]
             for x in h[1:]:
                 if x - cur[-1] <= 2:
@@ -198,13 +229,113 @@ def align(words, asr, min_word=0.06, max_gap_chars=6000):
                     cur = [x]
             runs.append(cur)
             h = max(runs, key=len)
-        ok = bool(h) and len(skel(w["w"])) > 0
-        w["ok"] = ok
-        if ok:
+        w["q"] = round(q[k], 2)
+        w["ok"] = bool(h) and len(sw[k]) > 0 and q[k] >= min_q
+        if w["ok"]:
             w["t0"], w["t1"] = asr[h[0]][1], asr[h[-1]][2]
     _monotone(words)
+    _outliers(words, outlier_s)
+    _feasible(words, min_word)
+    _trim_ends(words)
     _fill(words, min_word)
+    _finish_sentence(words, asr)
+    for w in words:
+        w.pop("q", None)
     return words
+
+
+def _finish_sentence(words, asr, max_words=3, per_word=0.32):
+    """If the take keeps talking after the last matched word, close that sentence (<= 3 words
+    the ASR misheard, e.g. 'हुँदैन' -> 'हो देना'), placed after it at ~0.32 s per word."""
+    sp = [k for k, w in enumerate(words) if w["spoken"]]
+    if not sp or not asr:
+        return
+    last = sp[-1]
+    rest = []
+    for k in range(last + 1, len(words)):
+        if words[k]["s"] != words[last]["s"]:
+            break
+        rest.append(k)
+    t_end = max(b for _, _, b in asr)
+    t = words[last]["t1"]
+    if not rest or len(rest) > max_words or t_end - t < 0.25:
+        return
+    step = min(per_word, (t_end - t) / len(rest))
+    for k in rest:
+        words[k].update(t0=t, t1=t + step, spoken=True)
+        t += step
+
+
+def _chars_before(words):
+    c, out = 0, []
+    for w in words:
+        out.append(c)
+        c += max(1, len(w["w"]))
+    return out
+
+
+def _residuals(words, idx, cpos, win=10):
+    """Offset of each anchor from the local speaking-rate line (running median, seconds)."""
+    t = np.array([words[i]["t0"] for i in idx])
+    c = np.array([cpos[i] for i in idx], float)
+    if len(idx) < 4:
+        return np.zeros(len(idx))
+    rate = max(1e-3, (t[-1] - t[0]) / max(1.0, c[-1] - c[0]))
+    off = t - rate * c
+    med = np.array([np.median(off[max(0, k - win):k + win + 1]) for k in range(len(idx))])
+    return np.abs(off - med)
+
+
+def _outliers(words, limit):
+    cpos = _chars_before(words)
+    for _ in range(3):
+        idx = [k for k, w in enumerate(words) if w["ok"]]
+        if len(idx) < 8:
+            return
+        res = _residuals(words, idx, cpos)
+        bad = [idx[k] for k in range(len(idx)) if res[k] > limit]
+        if not bad:
+            return
+        for i in bad:
+            words[i]["ok"] = False
+
+
+def _feasible(words, min_word):
+    """Drop anchors until every gap has >= min_word seconds per unmatched word between them."""
+    cpos = _chars_before(words)
+    for _ in range(len(words)):
+        idx = [k for k, w in enumerate(words) if w["ok"]]
+        if len(idx) < 2:
+            return
+        res = _residuals(words, idx, cpos)
+        worst = None
+        for m in range(len(idx) - 1):
+            k, j = idx[m], idx[m + 1]
+            g = j - k - 1
+            if g and words[j]["t0"] - words[k]["t1"] < min_word * g:
+                # drop the anchor further off the speaking-rate line (ties: the weaker match)
+                cand = (m if (res[m], -words[k]["q"]) >= (res[m + 1], -words[j]["q"]) else m + 1)
+                worst = idx[cand]
+                break
+        if worst is None:
+            return
+        words[worst]["ok"] = False
+
+
+def _trim_ends(words, win=20, dens=0.25):
+    """Matches at the very start/end only count when they sit in a dense matched region
+    (stray hits in an ad-lib or outro noise would otherwise stretch the spoken span)."""
+    m = np.array([w["ok"] for w in words], float)
+    if m.sum() < 3:
+        return
+    d = np.convolve(m, np.ones(win) / win, mode="same")
+    good = np.nonzero(d >= dens)[0]
+    if not len(good):
+        return
+    a, b = good[0] - win // 2, good[-1] + win // 2
+    for k, w in enumerate(words):
+        if w["ok"] and (k < a or k > b):
+            w["ok"] = False
 
 
 def _monotone(words):
@@ -259,7 +390,7 @@ def _fill(words, min_word):
         a, b = words[k]["t1"], words[j]["t0"]
         gap = list(range(k + 1, j))
         lens = np.array([max(1, len(words[g]["w"])) for g in gap], float)
-        spoken = (b - a) >= min_word * len(gap)
+        spoken = True                                 # anchors were made feasible: all spoken
         if not spoken:                                # not in the take: borrow from neighbours
             a = max(words[k]["t0"], a - 0.15 * len(gap))
             b = min(words[j]["t1"], b + 0.15 * len(gap))
