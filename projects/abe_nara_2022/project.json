@@ -1,0 +1,21 @@
+{
+  "title": "Nara, 8 July 2022",
+  "format": "shorts",
+  "duration": 10.0,
+  "script": "८ जुलाई २०२२, जापानको नारा सहरमा पूर्वप्रधानमन्त्री सिन्जो आबे भाषण दिँदैछन्— अचानक पछाडिबाट ठूलो धड्काको आवाज गुञ्जिन्छ! सुरक्षाकर्मीहरूकै घेराभित्र जापानका सबैभन्दा लामो समय शासन गर्ने नेता ढल्छन्। एकै क्षणमा आधुनिक जापानको इतिहास सदाका लागि बदलिन्छ।",
+  "voice": {"engine": "edge", "name": "ne-NP-SagarNeural", "rate": "+85%", "tight": true, "gap": 0.12},
+  "set": "station_square",
+  "cast": {"lead": "abe", "guards": ["guard"], "reactors": ["guard", "short", "elder"]},
+  "events": [{"type": "boom", "word": "धड्का"}],
+  "scenes": [
+    {"shot": "medium_wide"},
+    {"shot": "close_up", "from_word": "सिन्जो"},
+    {"shot": "reaction", "from_word": "सुरक्षाकर्मीहरूकै"},
+    {"shot": "wide_drift", "from_word": "एकै", "props": ["podium", "mic", "banner"]}
+  ],
+  "titles": [
+    "उहाँले अन्तिम पटक माइक समात्नुभयो… अनि जापान स्तब्ध भयो",
+    "कसरी नाराको एक क्षणले जापानको इतिहास बदल्यो",
+    "कसरी एउटा चुनावी भाषणले जापानको इतिहास बदल्यो"
+  ]
+}

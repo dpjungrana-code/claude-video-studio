@@ -1,0 +1,72 @@
+# claude-video-studio — PUBLIC repo: code, scripts and notebooks ONLY.
+# Personal media, renders, caches and secrets stay on the Mac / Google Drive.
+
+# --- local environment, backups, build output -------------------------------
+.tools/
+_backup/
+build/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+
+# --- caches (rebuilt on demand) ---------------------------------------------
+assets/sprites/
+assets/tts/
+assets/media/
+projects/*/media/
+projects/*/cache/
+
+# --- video / audio (personal recordings, voiceovers, renders) ---------------
+*.MOV
+*.mov
+*.mp4
+*.MP4
+*.m4v
+*.mkv
+*.webm
+*.avi
+*.wav
+*.WAV
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.ogg
+*.opus
+
+# --- photos / screenshots / contact sheets (may show real faces) ------------
+*.JPG
+*.jpg
+*.jpeg
+*.JPEG
+*.png
+*.PNG
+*.heic
+*.HEIC
+*.webp
+*.gif
+IMG_*
+youtube_channel.png
+
+# --- archives, logs, stamp files ---------------------------------------------
+*.zip
+*.log
+*.key
+*.ok
+
+# --- secrets ------------------------------------------------------------------
+.env
+.env.*
+*secret*
+*token*
+*.pem
+credentials*.json
+.claude/settings.local.json
+
+# --- pipeline outputs when --work points inside the repo (your words / media) --
+projects/*/transcripts/
+projects/*/aligned/
+projects/*/stills/
+projects/*/*_transcript.txt
+projects/*/credits.txt

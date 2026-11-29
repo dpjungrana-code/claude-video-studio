@@ -1,0 +1,11 @@
+{
+  "title": "शीर्षक",
+  "format": "shorts",
+  "duration": null,
+  "script": "पहिलो वाक्य यहाँ लेख्नुहोस्। दोस्रो वाक्य! तेस्रो वाक्य।",
+  "voice": {"engine": "edge", "name": "ne-NP-SagarNeural", "rate": "+30%", "tight": false},
+  "set": "station_square",
+  "cast": {"lead": "abe", "guards": ["guard"], "reactors": ["guard", "short", "elder"]},
+  "events": [],
+  "titles": ["", "", ""]
+}

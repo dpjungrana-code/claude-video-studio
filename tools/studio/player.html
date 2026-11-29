@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>claude_video Studio</title>
+<style>
+  :root { --bg:#120a08; --panel:#1d1310; --ink:#f5ead6; --dim:#a99a88; --gold:#d99b26; --red:#b82924; --cobalt:#23478c; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--ink); font:13px/1.4 -apple-system, "Kohinoor Devanagari", sans-serif; }
+  #app { display:flex; flex-direction:column; height:100%; }
+  #stage { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; padding:10px 16px 6px; }
+  #view { max-width:100%; max-height:100%; background:#000; box-shadow:0 6px 30px #0008; }
+  #bar { padding:6px 16px 12px; background:var(--panel); }
+  #hud { display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:6px; }
+  #hud b { color:var(--gold); font-weight:600; }
+  button { background:#2b1d18; color:var(--ink); border:1px solid #4d3a30; border-radius:6px; padding:4px 10px; cursor:pointer; font:inherit; }
+  button.on { background:var(--cobalt); border-color:#3d63ad; }
+  #tl { width:100%; height:64px; display:block; cursor:pointer; border-radius:4px; }
+  #cap { color:#ffe21a; font-weight:700; min-width:8em; }
+  .keys { color:var(--dim); margin-left:auto; }
+  #msg { position:fixed; top:12px; left:50%; transform:translateX(-50%); background:#000c; padding:6px 12px; border-radius:6px; display:none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage"><canvas id="view"></canvas></div>
+  <div id="bar">
+    <div id="hud">
+      <button id="play">▶ Play</button>
+      <span><b id="ft">0</b> · <span id="tt">0.00s</span></span>
+      <span>scene <b id="sc">-</b> <span id="shot"></span></span>
+      <span id="cap"></span>
+      <button id="look" class="on" title="L">Look</button>
+      <button id="qa" title="Q">QA boxes</button>
+      <button id="png" title="S">Save PNG</button>
+      <span class="keys">space play · ←/→ frame · ⇧←/→ 1 s · [ ] scene · L look · Q QA · S still</span>
+    </div>
+    <canvas id="tl"></canvas>
+  </div>
+</div>
+<div id="msg"></div>
+<audio id="au" preload="auto"></audio>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const Q = new URLSearchParams(location.search), D = Q.get("d") || "";
+const view = $("view"), vx = view.getContext("2d");
+const work = document.createElement("canvas"), wx = work.getContext("2d");
+const layer = document.createElement("canvas"), lx = layer.getContext("2d");
+const tl = $("tl"), tx = tl.getContext("2d");
+const au = $("au");
+let IX = null, frame = 0, playing = false, look = true, showQA = false;
+const scenes = new Map(), sceneLoading = new Map(), imgs = new Map(), svgImgs = new Map();
+const qaFrames = new Set();
+
+function msg(t, ms) { const m = $("msg"); m.textContent = t; m.style.display = t ? "block" : "none"; if (ms) setTimeout(() => (m.style.display = "none"), ms); }
+
+async function boot() {
+  if (!D) { msg("missing ?d=<studio dir>"); return; }
+  msg("loading timeline…");
+  IX = await (await fetch(D + "index.json")).json();
+  for (const c of [view, work, layer]) { c.width = IX.W; c.height = IX.H; }
+  document.title = (IX.title || IX.slug) + " · Studio";
+  au.src = IX.audio;
+  for (const q of IX.qa) qaFrames.add(q.f);
+  tl.width = tl.clientWidth * devicePixelRatio; tl.height = 64 * devicePixelRatio;
+  frame = Math.max(0, Math.min(IX.frames - 1, parseInt(Q.get("f") || "0", 10) || 0));
+  if (Q.get("qa")) { showQA = true; $("qa").classList.add("on"); }
+  await loadScene(sceneOf(frame).i);
+  msg(IX.qa.length ? `QA: ${qaFrames.size} frames with a caption over a face/hand (red ticks)` : "", 4000);
+  draw();
+}
+
+function sceneOf(f) { return IX.scenes.find((s) => f >= s.f0 && f < s.f1) || IX.scenes[IX.scenes.length - 1]; }
+
+function loadScene(i) {
+  if (scenes.has(i)) return Promise.resolve(scenes.get(i));
+  if (sceneLoading.has(i)) return sceneLoading.get(i);
+  const p = fetch(D + IX.scenes[i].file).then((r) => r.json()).then((js) => {
+    scenes.set(i, js);
+    const urls = new Set();
+    for (const [layers] of js.frames) for (const [, items] of layers) for (const it of items) if (it[0] !== "s") urls.add(it[0]);
+    return Promise.all([...urls].map(loadImg)).then(() => js);
+  });
+  sceneLoading.set(i, p);
+  return p;
+}
+
+function loadImg(url) {
+  if (imgs.has(url)) return imgs.get(url).p;
+  const im = new Image(), rec = { im, ok: false };
+  rec.p = new Promise((res) => { im.onload = () => { rec.ok = true; res(); }; im.onerror = () => res(); });
+  im.src = "/" + url;
+  imgs.set(url, rec);
+  return rec.p;
+}
+
+function svgImage(key, svg, m) {
+  let r = svgImgs.get(key);
+  if (r) return r.ok ? r.im : null;
+  const doc = `<svg xmlns="http://www.w3.org/2000/svg" width="${IX.W}" height="${IX.H}" viewBox="0 0 ${IX.W} ${IX.H}"><g transform="matrix(${m.join(" ")})">${svg}</g></svg>`;
+  const im = new Image(); r = { im, ok: false }; svgImgs.set(key, r);
+  im.onload = () => { r.ok = true; if (!playing) draw(); };
+  im.src = URL.createObjectURL(new Blob([doc], { type: "image/svg+xml" }));
+  if (svgImgs.size > 400) svgImgs.delete(svgImgs.keys().next().value);
+  return null;
+}
+
+function drawItems(ctx, items, f) {
+  items.forEach((it, k) => {
+    if (it[0] === "s") {
+      const im = svgImage(f + ":" + k, it[1], it[2]);
+      if (im) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.drawImage(im, 0, 0); }
+      return;
+    }
+    const rec = imgs.get(it[0]);
+    if (!rec) { loadImg(it[0]).then(() => { if (!playing) draw(); }); return; }
+    if (!rec.ok) return;
+    ctx.globalAlpha = it[7];
+    ctx.setTransform(it[1], it[2], it[3], it[4], it[5], it[6]);
+    ctx.drawImage(rec.im, 0, 0);
+  });
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+}
+
+function compose(f) {
+  const s = sceneOf(f), js = scenes.get(s.i);
+  if (!js) { loadScene(s.i).then(() => { if (!playing) draw(); }); return false; }
+  if (s.i + 1 < IX.scenes.length && f > s.f1 - 48) loadScene(s.i + 1);
+  const [layers, grade] = js.frames[f - js.f0];
+  const [r, g, b] = IX.bg;
+  wx.setTransform(1, 0, 0, 1, 0, 0); wx.globalCompositeOperation = "source-over";
+  wx.fillStyle = `rgb(${r * 255},${g * 255},${b * 255})`; wx.fillRect(0, 0, IX.W, IX.H);
+  for (const [sig, items] of layers) {
+    if (sig > 0) {
+      lx.setTransform(1, 0, 0, 1, 0, 0); lx.clearRect(0, 0, IX.W, IX.H);
+      drawItems(lx, items, f);
+      wx.filter = `blur(${sig}px)`; wx.drawImage(layer, 0, 0); wx.filter = "none";
+    } else drawItems(wx, items, f);
+  }
+  const [cool, desat, flash, whip, dir] = grade;
+  if (desat > 0) { lx.clearRect(0, 0, IX.W, IX.H); lx.drawImage(work, 0, 0); wx.filter = `saturate(${1 - desat})`; wx.drawImage(layer, 0, 0); wx.filter = "none"; }
+  if (cool > 0) { wx.globalCompositeOperation = "multiply"; wx.fillStyle = `rgb(${255 * (1 - 0.045 * cool)},${255 * (1 - 0.029 * cool)},255)`; wx.fillRect(0, 0, IX.W, IX.H); }
+  if (flash > 0) { wx.globalCompositeOperation = "lighter"; const k = 0.38 * flash * 255; wx.fillStyle = `rgb(${k},${k * 0.95},${k * 0.85})`; wx.fillRect(0, 0, IX.W, IX.H); }
+  if (look) {                                   // finish approximation: warm tone, lifted blacks, vignette
+    wx.globalCompositeOperation = "multiply"; wx.fillStyle = "rgb(255,250,237)"; wx.fillRect(0, 0, IX.W, IX.H);
+    const vg = wx.createRadialGradient(IX.W / 2, IX.H / 2, Math.min(IX.W, IX.H) * 0.35, IX.W / 2, IX.H / 2, Math.hypot(IX.W, IX.H) * 0.62);
+    vg.addColorStop(0, "#fff"); vg.addColorStop(1, "rgb(194,194,194)"); wx.fillStyle = vg; wx.fillRect(0, 0, IX.W, IX.H);
+    wx.globalCompositeOperation = "lighter"; wx.fillStyle = "rgb(15,8,5)"; wx.fillRect(0, 0, IX.W, IX.H);
+  }
+  wx.globalCompositeOperation = "source-over";
+  vx.setTransform(1, 0, 0, 1, 0, 0);
+  if (whip > 0.01) {                            // directional blur-whip at cuts
+    const sc = IX.W / 1080, k = whip * 110 * sc, sh = dir * whip * 160 * sc, n = 7;
+    vx.clearRect(0, 0, IX.W, IX.H);
+    for (let i = 0; i < n; i++) { vx.globalAlpha = i ? 1 / (i + 1) : 1; vx.drawImage(work, sh + (i / (n - 1) - 0.5) * k, 0); }
+    vx.globalAlpha = 1;
+  } else vx.drawImage(work, 0, 0);
+  return true;
+}
+
+function captionAt(t) { return IX.captions.find((c) => c.t0 <= t && t < c.t1) || null; }
+
+function drawCaption(f) {
+  const t = f / IX.fps, c = captionAt(t);
+  $("cap").textContent = c ? c.text : "";
+  if (!c) return;
+  const age = f - Math.round(c.t0 * IX.fps), a = age < 3 ? 0.42 : 1;
+  let size = IX.cap.size, stroke;
+  const maxw = IX.cap.maxw * IX.W;
+  for (;;) {
+    vx.font = `700 ${size}px "Kohinoor Devanagari", "Noto Sans Devanagari", sans-serif`;
+    stroke = Math.max(6, Math.floor(size * 0.12));
+    if (vx.measureText(c.text).width + 2 * stroke <= maxw || size <= 40) break;
+    size -= 4;
+  }
+  const x = IX.W / 2, y = IX.cap.y * IX.H, sh = Math.max(3, Math.floor(size / 18));
+  vx.textAlign = "center"; vx.textBaseline = "middle"; vx.lineJoin = "round";
+  vx.globalAlpha = a * 150 / 255; vx.lineWidth = 2 * stroke; vx.strokeStyle = vx.fillStyle = "#170b08";
+  vx.strokeText(c.text, x + sh, y + sh * 1.4); vx.fillText(c.text, x + sh, y + sh * 1.4);
+  vx.globalAlpha = a; vx.strokeText(c.text, x, y); vx.fillStyle = "#ffe21a"; vx.fillText(c.text, x, y);
+  vx.globalAlpha = 1;
+  if (showQA) {
+    const k = IX.captions.indexOf(c), bx = IX.caption_boxes[k];
+    if (bx) { vx.lineWidth = 4; vx.strokeStyle = qaFrames.has(f) ? "#ff3b30" : "#34c759"; vx.strokeRect(bx[0], bx[1], bx[2] - bx[0], bx[3] - bx[1]); }
+  }
+}
+
+function drawTimeline() {
+  const w = tl.width, h = tl.height, n = IX.frames, X = (f) => (f / n) * w, dp = devicePixelRatio;
+  tx.clearRect(0, 0, w, h);
+  IX.scenes.forEach((s, k) => {
+    tx.fillStyle = k % 2 ? "#2b1d18" : "#3a271f"; tx.fillRect(X(s.f0), 0, X(s.f1) - X(s.f0), h * 0.5);
+    tx.fillStyle = "#a99a88"; tx.font = `${11 * dp}px -apple-system, sans-serif`; tx.fillText(s.shot, X(s.f0) + 4 * dp, 14 * dp);
+  });
+  tx.fillStyle = "#d99b26";
+  for (const c of IX.captions) tx.fillRect(X(c.t0 * IX.fps), h * 0.56, Math.max(1, X(c.t1 * IX.fps) - X(c.t0 * IX.fps) - 2), h * 0.14);
+  tx.fillStyle = "#e8886b";
+  for (const e of IX.events) tx.fillRect(X(e.t * IX.fps) - dp, 0, 2 * dp, h * 0.5);
+  tx.fillStyle = "#ff3b30";
+  for (const f of qaFrames) tx.fillRect(X(f), h * 0.76, Math.max(1, w / n), h * 0.24);
+  tx.fillStyle = "#f5ead6"; tx.fillRect(X(frame) - dp, 0, 2 * dp, h);
+}
+
+function draw() {
+  if (!IX) return;
+  frame = Math.max(0, Math.min(IX.frames - 1, frame));
+  const s = sceneOf(frame);
+  if (compose(frame)) drawCaption(frame);
+  $("ft").textContent = "f" + frame; $("tt").textContent = (frame / IX.fps).toFixed(2) + "s";
+  $("sc").textContent = s.i; $("shot").textContent = s.shot + (qaFrames.has(frame) ? "  ⚠ caption over face/hand" : "");
+  drawTimeline();
+}
+
+function tick() {
+  if (!playing) return;
+  frame = Math.floor(au.currentTime * IX.fps);
+  if (au.ended || frame >= IX.frames) { setPlay(false); frame = IX.frames - 1; }
+  draw();
+  requestAnimationFrame(tick);
+}
+
+function setPlay(on) {
+  playing = on; $("play").textContent = on ? "❚❚ Pause" : "▶ Play";
+  if (on) { au.currentTime = frame / IX.fps; au.play().catch(() => {}); requestAnimationFrame(tick); } else au.pause();
+}
+
+function seek(f) { frame = f; if (playing) au.currentTime = frame / IX.fps; draw(); }
+
+$("play").onclick = () => setPlay(!playing);
+$("look").onclick = () => { look = !look; $("look").classList.toggle("on", look); draw(); };
+$("qa").onclick = () => { showQA = !showQA; $("qa").classList.toggle("on", showQA); draw(); };
+$("png").onclick = () => { const a = document.createElement("a"); a.download = `${IX.slug}_${IX.format}_f${frame}.png`; a.href = view.toDataURL("image/png"); a.click(); };
+let drag = false;
+const scrub = (e) => { const r = tl.getBoundingClientRect(); seek(Math.floor(((e.clientX - r.left) / r.width) * IX.frames)); };
+tl.onpointerdown = (e) => { drag = true; tl.setPointerCapture(e.pointerId); scrub(e); };
+tl.onpointermove = (e) => { if (drag) scrub(e); };
+tl.onpointerup = () => (drag = false);
+addEventListener("resize", () => { if (IX) { tl.width = tl.clientWidth * devicePixelRatio; drawTimeline(); } });
+addEventListener("keydown", (e) => {
+  if (!IX) return;
+  const s = sceneOf(frame);
+  if (e.key === " ") { e.preventDefault(); setPlay(!playing); }
+  else if (e.key === "ArrowRight") seek(frame + (e.shiftKey ? IX.fps : 1));
+  else if (e.key === "ArrowLeft") seek(frame - (e.shiftKey ? IX.fps : 1));
+  else if (e.key === "]") seek(s.i + 1 < IX.scenes.length ? IX.scenes[s.i + 1].f0 : frame);
+  else if (e.key === "[") seek(frame > s.f0 ? s.f0 : IX.scenes[Math.max(0, s.i - 1)].f0);
+  else if (e.key === "l" || e.key === "L") $("look").click();
+  else if (e.key === "q" || e.key === "Q") $("qa").click();
+  else if (e.key === "s" || e.key === "S") $("png").click();
+});
+boot().catch((e) => msg("Studio failed to load: " + e));
+</script>
+</body>
+</html>
