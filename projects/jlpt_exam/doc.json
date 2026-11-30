@@ -19,11 +19,66 @@
   "audio": {
     "lufs": -14,
     "sfx_db": -20,
-    "music_db": -26,
-    "music_gap_db": -22,
+    "music_lufs": -35.5,
+    "music_gap_lufs": -31,
+    "transition_swell_db": 3,
+    "hype_voice_lufs": -27,
+    "hype_burst_lufs": -18,
+    "cold_sfx_db": 2,
+    "callout_sfx_db": -4,
     "music_seed": 4
   },
   "captions": {"words": [2, 5], "size": 70},
+  "spoken": {},
+  "sync": {"max_clips": 40, "thresholds": {}},
+  "sample": {"start": 15, "middle": 15, "end": 10},
+
+  "cold_open": {
+    "enabled": true,
+    "hooks": [
+      {"role": "middle", "from": "एक्जाम नै दिन पाउनुहुन्न", "to": "आउट हुनुहुन्छ"},
+      {"role": "middle", "from": "एउटा यस्तो ट्रिक", "to": "बचाउन सक्छ"}
+    ],
+    "min": 10, "max": 14, "lead": 0.35, "hook_gap": 0.3, "max_pause": 0.22, "burst": 3.4, "xfade": 0.12,
+    "voice_cut": [0.55, 0.8], "burst_cut": [0.4, 0.5], "seed": 7,
+    "badge": ["HIGHLIGHTS", "यो भिडियोमा..."],
+    "shots": [
+      {"type": "exam_checklist", "dur": 6, "t": 1.38, "kw": ["Red", "आउट"], "p": {"focus": "redcard"}},
+      {"type": "news_highlight", "dur": 6, "t": 2.0, "kw": ["Dokkai", "ट्रिक"], "p": {"kicker": "読解 · Dokkai", "title": "しかし = उत्तर यहीं!", "lines": ["日本の電車はとても便利だ。毎日たくさんの人が使っている。", "しかし、朝のラッシュは本当に大変だ。", "だから、私は毎朝早く家を出ることにしている。"], "hl": [1], "color": "red"}},
+      {"type": "statement", "dur": 4, "t": 1.85, "kw": ["मार्क्स", "१५", "२०"], "p": {"lines": ["+१५–२० मार्क्स"], "size": 130, "accent": ["+१५–२०"], "stamp": "SAVE", "stamp_at": 0.5}},
+      {"type": "omr_animation", "dur": 6, "t": 2.2, "p": {"show": ["fill"], "fill_label": "OMR मा सँगसँगै गोलो"}},
+      {"type": "exam_checklist", "dur": 6, "t": 3.3, "kw": ["Zairyu"], "p": {"focus": "docs"}},
+      {"type": "calendar_countdown", "dur": 6, "t": 3.4, "kw": ["हप्ता", "दिन"], "p": {"mode": "week", "cross": true, "title": "Nov 29 – Dec 6"}},
+      {"type": "keyword_spotlight", "dur": 10, "t": 0.35, "p": {"seq_end": 0.86}},
+      {"type": "statement", "dur": 4, "t": 1.85, "p": {"lines": ["सिधै Red Card", "= आउट!"], "accent": ["Red", "Card"], "accent_col": "crimson", "stamp": "OUT", "stamp_at": 0.5}},
+      {"type": "exam_checklist", "dur": 4, "t": 1.85, "p": {"focus": "all", "stamp": "READY!"}},
+      {"type": "omr_animation", "dur": 6, "t": 1.4, "p": {"show": ["timer"], "timer_label": "३० सेकेन्ड नियम"}},
+      {"type": "calendar_countdown", "dur": 6, "t": 2.45, "p": {"mode": "nonew"}}
+    ],
+    "end_card": {"type": "title", "dur": 3, "t": 0.6, "len": 0.75, "p": {"kicker": "JLPT · Dec 6", "title": "अन्तिम ७ दिनको प्लान + ट्रिक", "sub": "सुरु गरौं!"}}
+  },
+
+  "aroll_bg_remove": true,
+  "aroll": {
+    "matte_model": "resnet50", "matte_width": 1920, "matte_ratio": 0.25, "chunk_s": 8, "fallback": "soft",
+    "topic": "JLPT",
+    "callouts": {
+      "start": [
+        {"kind": "dates", "cue": "नोभेम्बर २९", "dur": 4.5, "p": {"title": "Nov 29 – Dec 6", "chip": "७ दिन बाँकी"}},
+        {"kind": "heartbeat", "cue": "डर र तनाव", "dur": 4.2, "p": {"label": "डर + तनाव", "sub": "Stress?"}},
+        {"kind": "tags", "cue": "Listening मा", "dur": 4.6},
+        {"kind": "cards", "cue": "साना-साना गल्तीहरूबाट", "dur": 4.5},
+        {"kind": "marks", "cue": "महत्त्वपूर्ण टिप्सहरू", "dur": 4.5, "p": {"value": "+15–20", "label": "Marks", "stamp": "SAVE"}}
+      ],
+      "end": [
+        {"kind": "sleep", "cue": "पर्याप्त निद्रा", "dur": 4.8, "p": {"value": "7 Hours", "label": "Sleep", "chip": "कम्तीमा ७–८ घण्टा निद्रा"}},
+        {"kind": "levels", "cue": "कुन लेभलको", "dur": 4.8},
+        {"kind": "pass", "cue": "आशा छ", "dur": 4.0, "p": {"text": "合格", "sub": "PASS"}},
+        {"kind": "share", "cue": "लाइक, सब्सक्राइब", "dur": 7.0, "p": {"title": "कमेन्ट + सेयर"}},
+        {"kind": "outro", "cue": "धन्यवाद!", "dur": 4.0, "p": {"text": "頑張ってください!", "sub": "धेरै-धेरै शुभकामना!"}}
+      ]
+    }
+  },
 
   "media": {
     "campus":     {"commons": ["Yasuda Auditorium University of Tokyo", "Waseda University Okuma Auditorium", "Kyoto University clock tower"], "n": 3},

@@ -795,6 +795,25 @@ def icon(name, size=220, col=CREAM, accent=CRIMSON):
         poly(s, [P(50, 6), P(96, 90), P(4, 90)], YELLOW)
         rrect(s, 46 * u, 32 * u, 54 * u, 66 * u, 3 * u, INK)
         circle(s, P(50, 77), 5 * u, INK)
+    elif name == "heart":
+        circle(s, P(32, 38), 22 * u, accent)
+        circle(s, P(68, 38), 22 * u, accent)
+        poly(s, [P(12, 46), P(88, 46), P(50, 90)], accent)
+        circle(s, P(28, 32), 6 * u, mix(accent, CREAM, 0.45))
+    elif name == "thumb":
+        rrect(s, 30 * u, 44 * u, 82 * u, 90 * u, 10 * u, col)
+        poly(s, [P(34, 48), P(44, 14), P(56, 16), P(56, 48)], col)
+        rrect(s, 10 * u, 46 * u, 26 * u, 90 * u, 5 * u, accent)
+        for k in range(3):
+            line(s, P(60, 58 + k * 10), P(80, 58 + k * 10), RULE, th // 2 + 1)
+    elif name == "bubble":
+        rrect(s, 8 * u, 12 * u, 92 * u, 70 * u, 16 * u, col)
+        poly(s, [P(24, 66), P(44, 66), P(20, 92)], col)
+        for k in range(3):
+            circle(s, P(32 + k * 18, 41), 6 * u, accent)
+    elif name == "share":
+        poly(s, [P(10, 86), P(18, 52), P(40, 34), P(62, 30), P(62, 12), P(94, 44), P(62, 76), P(62, 56),
+                 P(42, 58), P(24, 68)], col)
     px = int(round(size * K))
     small = cv2.resize(s, (px, px), interpolation=cv2.INTER_AREA)
     return to_f(small)
@@ -1988,6 +2007,47 @@ def sfx(kind, seed=0):
     if kind in ("chime", "chime_s"):
         y = AU.chime(f0=659.0 if kind == "chime" else 880.0, dur=2.0 if kind == "chime" else 1.2, seed=seed)
         return y / (np.abs(y).max() + 1e-9)
+    if kind == "whoosh_s":                                           # short, airy (callouts / fast cuts)
+        y = AU.whoosh(0.28, seed=seed, up=True, lo=700, hi=7500)
+        return y / (np.abs(y).max() + 1e-9)
+    if kind == "riser":                                              # 1.7 s noise + tone sweep up, ends dead
+        n = int(1.7 * SR)
+        t = np.arange(n) / SR
+        u = t / t[-1]
+        x = AU.highpass(rng.normal(0, 1, n), 1500) * u ** 2.2
+        f = 180 * (10 ** (u * 1.0))
+        x = x * 0.6 + np.sin(2 * np.pi * np.cumsum(f) / SR) * u ** 1.6 * (0.7 + 0.3 * np.sin(2 * np.pi * (4 + 14 * u) * t))
+        x[-int(0.01 * SR):] *= np.linspace(1, 0, int(0.01 * SR))
+        y = x / (np.abs(x).max() + 1e-9)
+        return np.stack([y, y], 1)
+    if kind == "subdrop":                                            # sub-bass drop into starting.MOV
+        n = int(1.4 * SR)
+        t = np.arange(n) / SR
+        f = 32 + 46 * np.exp(-t / 0.25)
+        y = np.sin(2 * np.pi * np.cumsum(f) / SR) * _env(t, 0.004, 0.55)
+        y += AU.lowpass(rng.normal(0, 1, n), 300) * _env(t, 0.001, 0.05) * 0.5
+        y = y / (np.abs(y).max() + 1e-9)
+        return np.stack([y, y], 1)
+    if kind == "shutter":                                            # camera shutter: two dry clicks
+        n = int(0.16 * SR)
+        t = np.arange(n) / SR
+        y = np.zeros(n)
+        for t0, f0, g in ((0.0, 2600, 1.0), (0.045, 1900, 0.7)):
+            tt = np.clip(t - t0, 0, None)
+            on = t >= t0
+            y += on * g * (AU.highpass(rng.normal(0, 1, n), 2500) * _env(tt, 0.0002, 0.004) +
+                           0.6 * np.sin(2 * np.pi * f0 * tt) * _env(tt, 0.0005, 0.010))
+        y = y / (np.abs(y).max() + 1e-9)
+        return np.stack([y, y], 1)
+    if kind == "heartbeat":                                          # lub-dub, felt more than heard
+        n = int(0.6 * SR)
+        t = np.arange(n) / SR
+        y = np.zeros(n)
+        for t0, g in ((0.0, 1.0), (0.18, 0.7)):
+            tt = np.clip(t - t0, 0, None)
+            y += (t >= t0) * g * np.sin(2 * np.pi * (48 + 30 * np.exp(-tt / 0.03)) * tt) * _env(tt, 0.003, 0.07)
+        y = y / (np.abs(y).max() + 1e-9)
+        return np.stack([y, y], 1)
     n = int(0.7 * SR)
     t = np.arange(n) / SR
     if kind == "paper":
@@ -2059,6 +2119,539 @@ def music_bed(dur, seed=4, bpm=72):
     out += air
     rms = np.sqrt((out ** 2).mean()) + 1e-9
     return out / rms * 0.25
+
+
+# ====================================================================== cold open (highlights)
+# A 10-14 s teaser before starting.MOV: the best animated beats of the documentary cut every
+# 0.4-0.8 s with zoom punches, a "HIGHLIGHTS" badge and a progress line.  The plan (shots with
+# frame ranges, built by build_doc.plan_cold) is plain data so workers can render any frame.
+def _punch(img, z, sx=0.0, sy=0.0):
+    """Zoom about the frame centre + shake (design px), reflect-padded (no black edges)."""
+    if abs(z - 1) < 1e-3 and not sx and not sy:
+        return img
+    h, w = img.shape[:2]
+    M = np.float64([[z, 0, (1 - z) * w / 2 + sx * K], [0, z, (1 - z) * h / 2 + sy * K]])
+    return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
+@functools.lru_cache(maxsize=4)
+def _badge_sprite(s):
+    tx = text(s, 40, CREAM)
+    w, h = int(dw(tx) + 92), 66
+    S_ = surf(w, h)
+    rrect(S_, 0, 0, w - 1, h - 1, 16, CRIMSON)
+    rrect(S_, 3, 3, w - 4, h - 4, 13, mix(CRIMSON, CREAM, 0.35), th=2)
+    out = to_f(S_)
+    return paste(out, tx, 66, (h - dh(tx)) / 2)
+
+
+@functools.lru_cache(maxsize=2)
+def _rec_dot():
+    s_ = surf(30, 30)
+    circle(s_, (15, 15), 11, CREAM)
+    return to_f(s_)
+
+
+def _badge(img, t, total, top="HIGHLIGHTS", sub="यो भिडियोमा..."):
+    a = sm(t / 0.25) * (1 - sm((t - (total - 0.32)) / 0.25))
+    if a <= 0.003:
+        return img
+    e = back(t / 0.45)
+    x = 52 - 320 * (1 - clamp01(e))
+    b = _badge_sprite(top)
+    blit(img, b, x, 50, anchor=(0, 0), alpha=a)
+    if int(t * 2.2) % 2 == 0:                                   # blinking REC dot
+        blit(img, _rec_dot(), x + 33, 50 + 33, alpha=a)
+    if sub:
+        e2 = back((t - 0.18) / 0.4)
+        blit(img, chip(sub, 34, INK, GOLD), 52 - 320 * (1 - clamp01(e2)), 128, anchor=(0, 0),
+             alpha=a * clamp01(e2 * 1.5))
+    # progress line along the top edge
+    pw = int(W * clamp01(t / max(total, 0.1)))
+    if pw > 4:
+        r = surf(pw, 8)
+        rrect(r, 0, 0, pw - 1, 7, 3, GOLD)
+        blit(img, to_f(r), 0, 0, anchor=(0, 0), alpha=0.9 * a)
+    return img
+
+
+def render_cold(plan, f, media):
+    """One frame (float RGB, before finish) of the cold open at cold-local frame f."""
+    shots = plan["shots"]
+    s = next((x for x in shots if x["f0"] <= f < x["f1"]), shots[-1])
+    dt = (f - s["f0"]) / FPS
+    scene = dict(type=s["type"], p=s["p"], dur=s["dur"], i=s["i"], cues=s.get("cues", {}), fade_in=False)
+    img = render(scene, s["lt0"] + dt, f, media)
+    burst = s.get("burst")
+    z = 1 + (0.15 if burst else 0.085) * math.exp(-dt * 13)
+    sx, sy = kick(dt, 15 if burst else 7, 6)
+    img = _punch(img, z, sx, sy)
+    if burst and dt < 0.09:                                     # camera-flash frame on burst cuts
+        a = 0.42 * (1 - dt / 0.09)
+        img *= 1 - a
+        img += a * fl(CREAM)
+    b = plan.get("badge") or ["HIGHLIGHTS", "यो भिडियोमा..."]
+    _badge(img, f / FPS, plan["dur"], b[0], b[1] if len(b) > 1 else None)
+    return img
+
+
+def cold_cues(plan):
+    """(t, kind) sound cues of the cold open (cold-local seconds)."""
+    out = [(0.0, "whoosh")]
+    for k, s in enumerate(plan["shots"]):
+        t0 = s["f0"] / FPS
+        if k:
+            if s.get("burst"):
+                out.append((t0 - 0.02, "shutter"))
+            elif k % 2:
+                out.append((t0 - 0.12, "whoosh_s"))
+        scene = dict(type=s["type"], p=s["p"], dur=s["dur"], cues=s.get("cues", {}))
+        L = (s["f1"] - s["f0"]) / FPS
+        for lt, kind in _cue_list(scene):
+            if s["lt0"] <= lt < s["lt0"] + L and kind in ("thud", "boom", "chime_s", "pop"):
+                out.append((t0 + lt - s["lt0"], kind))
+    out.append((max(0.0, plan["dur"] - 1.75), "riser"))
+    return sorted(out)
+
+
+# ====================================================================== A-roll: backdrop + callouts
+# Behind the talking head (background removed by RVM): dark documentary backdrop with a
+# slowly scrolling perspective grid, a drifting warm glow, dust, and the current topic as a
+# huge faint glyph.  It is drawn at design res (1920x1080) and resized: it sits behind the
+# person, soft is right.  Callouts live in the left/right thirds, above 64 % of the height.
+@functools.lru_cache(maxsize=1)
+def _bd_base():
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    c0, c1 = fl(mix(COBALT, INK, 0.70)), fl(mix(INK, SHADOW, 0.12))
+    r = np.sqrt(((xx - W * 0.5) / (W * 0.72)) ** 2 + ((yy - H * 0.36) / (H * 0.82)) ** 2)
+    k = np.clip(r, 0, 1)[..., None] ** 1.2
+    img = c0 * (1 - k) + c1 * k
+    n = cv2.GaussianBlur(np.random.RandomState(9).normal(0, 1, (H // 2, W // 2)).astype(np.float32), (0, 0), 1.4)
+    img *= 1 + 0.02 * cv2.resize(n, (W, H))[..., None]
+    return np.ascontiguousarray(img, np.float32)
+
+
+@functools.lru_cache(maxsize=64)
+def _glow(cx, cy, rx=620, ry=420):
+    yy, xx = np.mgrid[0:H // 8, 0:W // 8].astype(np.float32) * 8
+    m = np.exp(-(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2))
+    return cv2.resize(m, (W, H))[..., None]
+
+
+@functools.lru_cache(maxsize=24)
+def _glyph(s, size=230):
+    """Text sprite at design density (for the design-res backdrop)."""
+    spr = text(s, size, CREAM)
+    if K != 1:
+        spr = cv2.resize(spr, (max(1, int(spr.shape[1] / K)), max(1, int(spr.shape[0] / K))),
+                         interpolation=cv2.INTER_AREA)
+    return spr
+
+
+def _grid(t):
+    g = np.zeros((H, W), np.uint8)
+    hz = int(H * 0.58)
+    vx = W * 0.5 + 50 * math.sin(t * 0.11)
+    for i in range(-16, 17):                                    # floor rays to the vanishing point
+        cv2.line(g, (int(vx + i * 30), hz), (int(vx + i * 300), H + 40), 150, 1, cv2.LINE_AA)
+    ph = (t * 0.32) % 1.0
+    for j in range(14):                                         # floor rows scrolling towards us
+        d = (j + ph) / 14
+        y = int(hz + (H - hz) * d ** 2.2)
+        cv2.line(g, (0, y), (W, y), int(40 + 170 * d), 1, cv2.LINE_AA)
+    off = (t * 7) % 120
+    for x in np.arange(-120, W + 120, 120) + off:               # faint back-wall grid
+        cv2.line(g, (int(x), 0), (int(x), hz), 55, 1, cv2.LINE_AA)
+    for y in range(40, hz, 120):
+        cv2.line(g, (0, y), (W, y), 45, 1, cv2.LINE_AA)
+    return g
+
+
+def aroll_backdrop(t, topic=None, prev=None, mixf=1.0, seed=0):
+    """Full-frame float RGB (OH, OW, 3) backdrop for frame time t."""
+    img = _bd_base().copy()
+    gx, gy = W * (0.5 + 0.2 * math.sin(t * 0.13 + seed)), H * (0.40 + 0.07 * math.sin(t * 0.09 + 1))
+    img += fl(GOLD) * (0.085 * _glow(int(gx) // 16 * 16, int(gy) // 16 * 16))
+    img += fl(mix(COBALT, SKY, 0.4)) * (0.06 * _glow(int(W - gx) // 16 * 16, int(H * 0.75) // 16 * 16, 800, 300))
+    g = _grid(t).astype(np.float32) * (0.11 / 255.0)
+    img += g[..., None] * fl(mix(SKY, COBALT, 0.35))
+    for s, a in ((prev, 1 - mixf), (topic, mixf)):
+        if s and a > 0.01:
+            spr = _glyph(s)
+            h, w = spr.shape[:2]
+            x = W * 0.5 + 70 * math.sin(t * 0.07 + len(s)) - w / 2
+            y = H * 0.27 - h / 2 + 10 * math.sin(t * 0.3)
+            blit_M(img, spr, T(x, y), alpha=0.075 * a)
+    if K != 1:
+        img = cv2.resize(img, (OW, OH), interpolation=cv2.INTER_LINEAR)
+    dust(img, t, n=30, seed=seed + 3, op=0.07)
+    return img
+
+
+@functools.lru_cache(maxsize=32)
+def _focus_mask(cx, cy, rx, ry):
+    """Soft ellipse (1 inside) at 1/8 res, resized to output px; args in output px // 8."""
+    h, w = OH // 8, OW // 8
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    r = np.sqrt(((xx - cx) / max(rx, 1)) ** 2 + ((yy - cy) / max(ry, 1)) ** 2)
+    m = np.clip((1.25 - r) / 0.5, 0, 1)
+    m = m * m * (3 - 2 * m)
+    return cv2.resize(m.astype(np.float32), (OW, OH), interpolation=cv2.INTER_LINEAR)[..., None]
+
+
+def soft_background(fg, face=None):
+    """Fallback without a matte: keep the person sharp in a soft ellipse around the face +
+    torso; outside it the original background is blurred, a little darker and desaturated.
+    fg: float RGB (OH, OW, 3); face: (cx, cy, fw, fh) output px or None."""
+    small = cv2.resize(fg, (OW // 8, OH // 8), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), 2.2)
+    g = small @ np.array([0.299, 0.587, 0.114], np.float32)
+    small = (small * 0.78 + g[..., None] * 0.22) * 0.80 + fl(SHADOW) * 0.035
+    bl = cv2.resize(small, (OW, OH), interpolation=cv2.INTER_LINEAR)
+    if face is None:
+        face = (OW * 0.5, OH * 0.38, OW * 0.2, OH * 0.34)
+    cx, cy, fw, fh = face
+    m = _focus_mask(int(cx / 8) // 4 * 4, int((cy + 0.85 * fh) / 8) // 4 * 4, int(1.9 * fw / 8) // 4 * 4 + 4,
+                    int(2.5 * fh / 8) // 4 * 4 + 4)
+    bl += (fg - bl) * m
+    return bl
+
+
+def matte_composite(fg, alpha, bd, prev=None, shadow=(18, 16), shadow_op=0.5):
+    """Person over the backdrop.  alpha: uint8 matte (any size); edges softened ~1 px, noise
+    crushed, temporally steadied (small changes only, so motion never ghosts), soft drop
+    shadow on the backdrop.  Returns (frame, alpha_for_next_frame)."""
+    a = alpha.astype(np.float32) * (1 / 255.0)
+    mh, mw = a.shape
+    sk = mw / W                                                    # matte px per design unit
+    a = cv2.GaussianBlur(a, (0, 0), max(0.6, 0.9 * sk))
+    a = np.clip((a - 0.04) / 0.92, 0, 1)
+    if prev is not None and prev.shape == a.shape:
+        d = np.abs(a - prev)
+        a = np.where(d < 0.10, 0.55 * a + 0.45 * prev, a)
+    sh = np.zeros_like(a)
+    dx, dy = int(shadow[0] * sk), int(shadow[1] * sk)
+    sh[dy:, dx:] = a[:mh - dy, :mw - dx]
+    sh = cv2.GaussianBlur(sh, (0, 0), 16 * sk) * shadow_op
+    both = cv2.resize(np.dstack([a, sh]), (OW, OH), interpolation=cv2.INTER_LINEAR)
+    A, S = both[..., 0:1], both[..., 1:2]
+    bd *= 1 - S
+    bd += (fg - bd) * A
+    return bd, a
+
+
+# ---------------------------------------------------------------------- callouts
+CALLOUT_TOPIC = {"dates": "12月6日", "heartbeat": "緊張", "tags": "読解 · 聴解", "marks": "+15–20", "cards": "在留カード",
+                 "sleep": "睡眠", "pass": "合格", "levels": "N5 – N1", "share": "シェア", "outro": "頑張って"}
+CO_X = {"left": 0.185, "right": 0.815}
+CO_Y = 0.35
+
+
+class _Put:
+    """Callout-local placement: (x, y) relative to the callout centre, scaled by its entry."""
+
+    def __init__(self, img, cx, cy, s, a):
+        self.img, self.cx, self.cy, self.s, self.a = img, cx, cy, s, a
+
+    def __call__(self, spr, x=0.0, y=0.0, s=1.0, rot=0.0, alpha=1.0, anchor=(0.5, 0.5), mode="over"):
+        if alpha * self.a > 0.003:
+            blit(self.img, spr, self.cx + x * self.s, self.cy + y * self.s, s=s * self.s, rot=rot,
+                 alpha=clamp01(alpha * self.a), anchor=anchor, mode=mode)
+
+
+@functools.lru_cache(maxsize=16)
+def _panel(w, h):
+    s_ = surf(w, h)
+    rrect(s_, 0, 0, w - 1, h - 1, 26, mix(INK, SHADOW, 0.45), 212)
+    rrect(s_, 3, 3, w - 4, h - 4, 23, GOLD, 170, th=3)
+    return with_shadow(to_f(s_), 18, 0.55, 10, 16)[0]
+
+
+@functools.lru_cache(maxsize=4)
+def _mini_red(w=150, h=210):
+    s_ = surf(w, h)
+    rrect(s_, 0, 0, w - 1, h - 1, 16, CRIMSON)
+    rrect(s_, 8, 8, w - 9, h - 9, 11, mix(CRIMSON, CREAM, 0.3), th=3)
+    out = to_f(s_)
+    for k, s in enumerate(("RED", "CARD")):
+        tx = text(s, 40, CREAM)
+        paste(out, tx, (w - dw(tx)) / 2, 50 + k * 56)
+    return with_shadow(out, 12, 0.6, 8, 12)[0]
+
+
+def _ecg_local(put, lt, x0, x1, y, amp=46, col=CRIMSON):
+    n = 90
+    xs = np.linspace(x0, x1, n)
+    ph = (xs / 170 - lt * 1.3) % 1.0
+    ys = y - amp * (np.exp(-((ph - 0.1) / 0.02) ** 2) - 0.35 * np.exp(-((ph - 0.15) / 0.015) ** 2)
+                    + 0.4 * np.exp(-((ph - 0.32) / 0.03) ** 2))
+    w_, h_ = int(x1 - x0 + 20), int(2 * amp + 30)
+    s_ = surf(w_, h_)
+    for i in range(n - 1):
+        line(s_, (xs[i] - x0 + 10, ys[i] - y + amp + 15), (xs[i + 1] - x0 + 10, ys[i + 1] - y + amp + 15), col, 5)
+    put(to_f(s_), (x0 + x1) / 2, y)
+
+
+def draw_callout(img, co, t):
+    """Draw one callout (dict kind/t0/t1/side/p) at A-roll part time t (design units)."""
+    lt = t - co["t0"]
+    if lt < 0 or t > co["t1"]:
+        return img
+    p = co.get("p", {})
+    side = co.get("side", "right")
+    e = back(lt / 0.42)
+    ex = sm((co["t1"] - t) / 0.32)
+    dirn = -1 if side == "left" else 1
+    cx = W * CO_X[side] + dirn * (90 * (1 - sm(lt / 0.38)) + 70 * (1 - ex))
+    cy = H * p.get("y", CO_Y) + 6 * math.sin(t * 1.7)
+    put = _Put(img, cx, cy, (0.86 + 0.14 * clamp01(e)) * p.get("scale", 1.0), clamp01(e * 1.6) * ex)
+    k = co["kind"]
+    if k == "dates":
+        put(_panel(520, 370))
+        put(text(p.get("title", "Nov 29 – Dec 6"), 44, CREAM), 0, -142)
+        a1, a2 = back((lt - 0.10) / 0.35), back((lt - 0.95) / 0.35)
+        put(_day_tile(0, ""), -150, -6, s=0.62 * (0.7 + 0.3 * clamp01(a1)), alpha=clamp01(a1))
+        put(_day_tile(len(DAYS) - 1, ""), 150, -12, s=0.68 * (0.7 + 0.3 * clamp01(a2)), rot=-4, alpha=clamp01(a2))
+        g = sm((lt - 0.35) / 0.6)
+        if g > 0:
+            aw = int(150 * g)
+            s_ = surf(aw + 40, 40)
+            rrect(s_, 0, 14, aw, 25, 5, GOLD)
+            if g > 0.95:
+                poly(s_, [(aw - 6, 2), (aw + 32, 20), (aw - 6, 38)], GOLD)
+            put(to_f(s_), -75, -6, anchor=(0, 0.5))
+        put(chip(p.get("chip", "७ दिन बाँकी"), 38, INK, GOLD), 0, 136, alpha=sm((lt - 1.2) / 0.3))
+    elif k == "heartbeat":
+        put(_panel(500, 300))
+        ph = (lt * 1.35) % 1.0
+        beat = math.exp(-ph * 10) + 0.6 * math.exp(-max(0, ph - 0.2) * 10) * (ph > 0.2)
+        put(icon("heart", 150, CREAM, CRIMSON), -150, -10, s=1 + 0.14 * beat)
+        _ecg_local(put, lt, -60, 210, -30)
+        put(text(p.get("label", "डर + तनाव"), 54, CRIMSON), 70, 62)
+        put(text(p.get("sub", "Stress?"), 34, mix(CREAM, SKY, 0.4), bold=False), 70, 112)
+    elif k == "tags":
+        tags = p.get("tags", [["読解  Dokkai", "Reading"], ["聴解  Choukai", "Listening"]])
+        for j, (lab, sub) in enumerate(tags):
+            a = back((lt - 0.08 - 0.32 * j) / 0.36)
+            y = -80 + j * 165
+            bg, fg = (GOLD, INK) if j % 2 == 0 else (CRIMSON, CREAM)
+            put(chip(lab, 56, fg, bg, padx=34, pady=16), 0, y, s=0.8 + 0.2 * clamp01(a), alpha=clamp01(a * 1.5))
+            put(text(sub, 34, CREAM, shadow=3), 0, y + 66, alpha=sm((lt - 0.3 - 0.32 * j) / 0.3))
+    elif k == "marks":
+        put(_panel(480, 320))
+        g = sm((lt - 0.15) / 0.7)
+        lab = "+%d" % int(round(15 * g)) if g < 1 else p.get("value", "+15–20")
+        put(text(lab, 122, GOLD, shadow=4), 0, -36)
+        put(text(p.get("label", "Marks"), 52, CREAM), 0, 72)
+        _stamp_local(put, lt - 1.05, p.get("stamp", "SAVE"), 150, 110)
+    elif k == "cards":
+        a = back((lt - 0.05) / 0.4)
+        put(with_shadow(_id_card("zairyu"))[0], -60, -30, s=0.52 * (0.8 + 0.2 * clamp01(a)), rot=-7, alpha=clamp01(a))
+        dt = lt - 0.7
+        if dt > 0:
+            g = clamp01(dt / 0.18)
+            sx, sy = kick(dt - 0.18, 16) if dt > 0.18 else (0, 0)
+            put(_mini_red(), 150 + sx, 10 + sy, s=lerp(2.0, 1.0, g * g), rot=lerp(-25, 10, g), alpha=clamp01(g * 1.5))
+        put(icon("warning", 90), -210, -150, alpha=sm((lt - 0.9) / 0.3), s=1 + 0.08 * math.sin(lt * 6))
+        put(chip(p.get("chip", "Zairyu Card · Red Card"), 36, CREAM, mix(CRIMSON, INK, 0.2)), 0, 150,
+            alpha=sm((lt - 1.0) / 0.3))
+    elif k == "sleep":
+        put(_panel(480, 320))
+        put(icon("moon", 150), -150, -40, s=1 + 0.04 * math.sin(lt * 2), rot=-8)
+        put(text(p.get("value", "7–8 Hours"), 70, GOLD, shadow=3), 70, -50)
+        put(text(p.get("label", "Sleep"), 50, CREAM), 70, 22)
+        put(chip(p.get("chip", "कम्तीमा ७–८ घण्टा निद्रा"), 32, INK, GOLD), 0, 112, alpha=sm((lt - 0.6) / 0.3))
+        for j in range(3):                                         # rising z z z
+            ph = (lt * 0.6 + j / 3) % 1.0
+            put(text("z", 34 + 12 * j, mix(CREAM, SKY, 0.5)), -90 + 24 * j + 20 * ph, -110 - 70 * ph,
+                alpha=math.sin(math.pi * ph))
+    elif k == "pass":
+        dt = lt - 0.12
+        if dt > 0:
+            st = stamp(p.get("text", "合格"), 150, CRIMSON, p.get("sub", "PASS"))
+            g = clamp01(dt / 0.16)
+            sx, sy = kick(dt - 0.16, 16) if dt > 0.16 else (0, 0)
+            glow = _glow_of(p.get("text", "合格"), p.get("sub", "PASS"))
+            put(glow, sx, sy, s=lerp(2.1, 1.0, g * g) * 1.02, rot=-9, alpha=(0.55 + 0.25 * math.sin(lt * 4)) * g,
+                mode="add")
+            put(st, sx, sy, s=lerp(2.1, 1.0, g * g), rot=-9, alpha=clamp01(g * 1.4))
+    elif k == "levels":
+        levels = p.get("levels", ["N5", "N4", "N3", "N2", "N1"])
+        cols = [COBALT, mix(COBALT, GOLD, 0.5), GOLD, mix(GOLD, CRIMSON, 0.5), CRIMSON]
+        n = len(levels)
+        put(_panel(540, 290))
+        put(text(p.get("title", "JLPT Level"), 40, CREAM), 0, -100)
+        for j, lv in enumerate(levels):
+            a = back((lt - 0.08 - 0.16 * j) / 0.32)
+            put(_level_disc(lv, cols[j % len(cols)]), (j - (n - 1) / 2) * 98, -8 + 6 * math.sin(lt * 2 + j),
+                s=(0.6 + 0.4 * clamp01(a)) * 0.98, alpha=clamp01(a * 1.5))
+        put(chip(p.get("chip", "तपाईं कुन लेभल?"), 40, INK, GOLD), 0, 96, alpha=sm((lt - 0.9) / 0.3))
+    elif k == "share":
+        put(_panel(520, 330))
+        put(text(p.get("title", "कमेन्ट + सेयर"), 52, CREAM), 0, -110)
+        for j, (ic, lab) in enumerate((("thumb", "Like"), ("bubble", "Comment"), ("share", "Share"))):
+            a = back((lt - 0.2 - 0.18 * j) / 0.32)
+            x = (j - 1) * 160
+            put(icon(ic, 110, CREAM, GOLD if j != 2 else CRIMSON), x, 0, s=0.6 + 0.4 * clamp01(a), alpha=clamp01(a))
+            put(text(lab, 30, mix(CREAM, SKY, 0.4)), x, 82, alpha=clamp01(a))
+        tap = lt - 1.3
+        if 0 < tap < 0.8:
+            r = int(30 + 90 * tap)
+            s_ = surf(2 * r + 10, 2 * r + 10)
+            circle(s_, (r + 5, r + 5), r, GOLD, th=5)
+            put(to_f(s_), 160, 0, alpha=1 - tap / 0.8)
+    elif k == "outro":
+        a = back((lt - 0.05) / 0.4)
+        put(chip(p.get("text", "頑張ってください!"), 60, INK, GOLD, padx=36, pady=18), 0, -20,
+            s=0.7 + 0.3 * clamp01(a), rot=-3, alpha=clamp01(a * 1.5))
+        put(text(p.get("sub", "धेरै-धेरै शुभकामना!"), 40, CREAM, shadow=3), 0, 70, alpha=sm((lt - 0.5) / 0.3))
+        for j in range(5):
+            ph = (lt * 0.8 + j * 0.21) % 1.0
+            ang = j * 72 + lt * 40
+            rr = 190 + 30 * ph
+            put(_spark(), rr * math.cos(math.radians(ang)), -20 + 0.45 * rr * math.sin(math.radians(ang)),
+                s=0.6 + 0.6 * math.sin(math.pi * ph), alpha=math.sin(math.pi * ph), rot=lt * 90)
+    return img
+
+
+def _stamp_local(put, dt, s, x, y, size=70):
+    if dt < 0:
+        return
+    st = stamp(s, size, CRIMSON)
+    g = clamp01(dt / 0.16)
+    sx, sy = kick(dt - 0.16, 12) if dt > 0.16 else (0, 0)
+    put(st, x + sx, y + sy, s=lerp(2.0, 1.0, g * g), rot=-10, alpha=clamp01(g * 1.4))
+
+
+@functools.lru_cache(maxsize=8)
+def _glow_of(s, sub):
+    st = stamp(s, 150, CRIMSON, sub)
+    g = cv2.GaussianBlur(st, (0, 0), 16 * K)
+    g[..., :3] = g[..., 3:4] * fl(mix(GOLD, CRIMSON, 0.35)) * 1.6
+    return g
+
+
+@functools.lru_cache(maxsize=8)
+def _level_disc(lv, col):
+    s_ = surf(96, 96)
+    circle(s_, (48, 48), 44, col)
+    circle(s_, (48, 48), 44, INK, th=4)
+    out = to_f(s_)
+    tx = text(lv, 40, CREAM if col != GOLD else INK)
+    return with_shadow(paste(out, tx, 48 - dw(tx) / 2, 48 - dh(tx) / 2 + 2), 8, 0.5, 4, 6)[0]
+
+
+@functools.lru_cache(maxsize=1)
+def _spark():
+    s_ = surf(40, 40)
+    poly(s_, [(20, 0), (24, 16), (40, 20), (24, 24), (20, 40), (16, 24), (0, 20), (16, 16)], YELLOW)
+    return to_f(s_)
+
+
+def callout_cues(co):
+    """(part-local t, kind) sounds for one callout: a soft whoosh in, then its own accents."""
+    t0, k = co["t0"], co["kind"]
+    out = [(t0 - 0.08, "whoosh_s")]
+    acc = {"dates": [(0.10, "pop"), (0.95, "pop"), (1.3, "chime_s")], "heartbeat": [(0.0, "heartbeat"), (0.74, "heartbeat")],
+           "tags": [(0.08, "pop"), (0.40, "pop")], "marks": [(0.15 + 0.1 * j, "tick") for j in range(7)] + [(1.21, "thud")],
+           "cards": [(0.05, "pop"), (0.88, "thud")], "sleep": [(0.2, "chime_s")], "pass": [(0.28, "thud"), (0.35, "chime")],
+           "levels": [(0.08 + 0.16 * j, "pop") for j in range(5)], "share": [(0.2 + 0.18 * j, "pop") for j in range(3)] + [(1.3, "tap")],
+           "outro": [(0.05, "chime")]}.get(k, [(0.05, "pop")])
+    out += [(t0 + a, b) for a, b in acc]
+    return [(t, kk) for t, kk in out if t < co["t1"]]
+
+
+# ====================================================================== loudness (BS.1770, 48 kHz)
+def lufs_np(x, sr=SR):
+    """Integrated loudness (LUFS) of a float (n,) or (n, ch) signal: K-weighting, 400 ms blocks
+    (75 % overlap), -70 LUFS absolute and -10 LU relative gates.  -inf if silent."""
+    from scipy import signal
+    x = np.asarray(x, np.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    if len(x) < sr * 0.4:
+        return -np.inf
+    b1, a1 = [1.53512485958697, -2.69169618940638, 1.19839281085285], [1.0, -1.69065929318241, 0.73248077421585]
+    b2, a2 = [1.0, -2.0, 1.0], [1.0, -1.99004745483398, 0.99007225036621]
+    y = signal.lfilter(b2, a2, signal.lfilter(b1, a1, x, axis=0), axis=0)
+    c = np.concatenate([np.zeros((1, y.shape[1])), np.cumsum(y * y, axis=0)])
+    blk, hop = int(0.4 * sr), int(0.1 * sr)
+    st = np.arange(0, len(y) - blk + 1, hop)
+    ms = ((c[st + blk] - c[st]) / blk).sum(1)
+    lk = -0.691 + 10 * np.log10(ms + 1e-20)
+    g = ms[lk > -70]
+    if not len(g):
+        return -np.inf
+    rel = -0.691 + 10 * np.log10(g.mean()) - 10
+    g = ms[(lk > -70) & (lk > rel)]
+    return float(-0.691 + 10 * np.log10(g.mean())) if len(g) else -np.inf
+
+
+def hype_bed(dur, voice_end, seed=7, bpm=100):
+    """Energetic/suspense bed for the cold open: pulsing A-minor bass on eighths, offbeat hats,
+    a tense minor-second pad; after `voice_end` (the music-only burst) four-on-the-floor kick,
+    sixteenth hats and an opening filter.  Ends dead on `dur` (the sub drop lands after it).
+    Returns (stereo float32, RMS 1/4, index of the burst start)."""
+    from scipy import signal
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    rng = np.random.RandomState(seed)
+    out = np.zeros((n, 2), np.float32)
+    beat = 60.0 / bpm
+    nb = int(voice_end * SR)
+    roots = [55.0, 55.0, 43.65, 49.0]
+    e8 = beat / 2
+    for j in range(int(dur / e8) + 1):                            # bass pulse
+        a = int(j * e8 * SR)
+        L = min(int(e8 * SR), n - a)
+        if L <= 0:
+            break
+        f = roots[(j // 8) % 4]
+        tt = np.arange(L) / SR
+        y = sum(np.sin(2 * np.pi * f * h * tt) / h for h in range(1, 6)) * np.exp(-tt / 0.16) * np.minimum(1, tt / 0.004)
+        out[a:a + L] += (y * 0.5)[:, None].astype(np.float32)
+    pad = (np.sin(2 * np.pi * 220.0 * t) + 0.8 * np.sin(2 * np.pi * 233.08 * t + 1) +
+           0.5 * np.sin(2 * np.pi * 329.63 * t + 2)) * 0.12
+    swell = np.minimum(1, t / 1.5) * (0.6 + 0.4 * np.clip(t / max(dur, 1), 0, 1))
+    out[:, 0] += (pad * swell).astype(np.float32)
+    out[:, 1] += (np.roll(pad, 160) * swell).astype(np.float32)
+    hat_n = rng.normal(0, 1, int(0.06 * SR))
+    hat = signal.sosfilt(signal.butter(2, 7000, "high", fs=SR, output="sos"), hat_n) * np.exp(-np.arange(len(hat_n)) / SR / 0.018)
+    step = beat / 4
+    for j in range(int(dur / step) + 1):
+        tj = j * step
+        burst = tj >= voice_end
+        if not burst and j % 2 == 0:                               # voice part: offbeat 8ths only
+            continue
+        a = int(tj * SR)
+        L = min(len(hat), n - a)
+        if L > 0:
+            g = 0.22 if burst else 0.14
+            pan = 0.35 + 0.3 * (j % 2)
+            out[a:a + L, 0] += (hat[:L] * g * (1 - pan)).astype(np.float32)
+            out[a:a + L, 1] += (hat[:L] * g * pan).astype(np.float32)
+    kt = np.arange(int(0.3 * SR)) / SR
+    kick_ = np.sin(2 * np.pi * np.cumsum(110 * np.exp(-kt / 0.05) + 45) / SR) * np.exp(-kt / 0.22)
+    for j in range(int(dur / beat) + 1):
+        tj = j * beat
+        if tj < voice_end:
+            continue
+        a = int(tj * SR)
+        L = min(len(kick_), n - a)
+        if L > 0:
+            out[a:a + L] += (kick_[:L] * 0.9)[:, None].astype(np.float32)
+    # filter: closed under the voice, opening through the burst
+    lo = signal.sosfilt(signal.butter(2, 1400, "low", fs=SR, output="sos"), out, axis=0).astype(np.float32)
+    if nb < n:
+        m = np.zeros(n, np.float32)
+        m[nb:] = np.clip((t[nb:] - voice_end) / 0.6, 0, 1)
+        out = lo * (1 - m[:, None]) + out * m[:, None]
+    else:
+        out = lo
+    f = int(0.03 * SR)
+    out[-f:] *= np.linspace(1, 0, f, dtype=np.float32)[:, None]
+    rms = np.sqrt((out ** 2).mean()) + 1e-9
+    return out / rms * 0.25, nb
 
 
 def set_res(res="1080p"):
