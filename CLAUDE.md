@@ -1,7 +1,93 @@
-# claude_video — Nepali hand-inked cel caricature pipeline
+# claude_video — Nepali documentary studio (v2 real-media factory + hand-inked cartoon pipeline)
 
-Code-drawn 2.5D cartoon documentaries in Nepali. Never rebuild `kit/` or `.tools/`.
-Reuse the library, write a `project.json`, run one command.
+Two pipelines share `kit/`. Never rebuild `kit/` or `.tools/`.
+- **v2 Universal Documentary Factory** (real face A-roll + voiceover documentary, any genre): `run_project.py`,
+  `colab/render_studio.ipynb`, `/new-video <slug>` → section right below.
+- **Cartoon pipeline** (code-drawn caricature shorts / long-form): `make.py` → "Session protocol" further down.
+- **v1 archive — never edit:** `projects/jlpt_exam/` + `colab/render_jlpt.ipynb` (and do not change the behaviour of the
+  v1 modules they import: `kit/doc_kit.py`, `kit/align_text.py`, `kit/media_fetch.py`). v2 code lives in new modules.
+
+## v2 Universal Documentary Factory
+`[cold open 10–14 s] → [starting.MOV in a virtual studio] → [documentary on the voiceover] → [ending.MOV]`, 24 fps,
+native 4K, SDR BT.709 (tagged; HDR tone-mapped), h264_nvenc (libx264 fallback), −14 LUFS / −1 dBTP. All free, no API keys.
+```sh
+python3 run_project.py --project <slug> --stages transcribe,align,check_sync,fetch,preview,render [--sample] [--res 4k] [--work DIR]
+python3 kit/validate_project.py projects/<slug>/project.json        # must say 0 errors before any render
+python3 run_project.py --selftest /tmp/v2test                        # map + 2.5D + studio + card + genre mix check
+```
+Stages: `transcribe align check_sync fetch plates matte plan preview render credits`. `--sample` = PREVIEW_TEST (~45 s:
+highlights + 8 s studio start + windows on the first 3D map, 2.5D scene and motion card + 7 s end). Locally (Mac) use the
+`.tools` python plus a Playwright venv for maps/cards; whisper/RVM/Depth Anything/NVENC are the Colab GPU path.
+Media folder (`--work`; Colab `MyDrive/claude_video_media/<slug>/`): `starting.*`, `voiceover.*` (or any m4a/mp3/wav),
+`ending.*`, optional `studio_bg.jpg`, `align_pins.json`, user-edited `start_transcript.txt` / `end_transcript.txt`
+(created from whisper ONLY if missing, never overwritten). Outputs + caches land there: `cache/{matte,maps,gfx,depth,
+callouts}` (content-hash keys → unchanged scenes never re-render), `aligned/sync_audit.txt`, `preview_sheet.png`,
+`<slug>_preview_1080p.mp4`, `<slug>_final[_4k].mp4`, `credits.txt` (< 1,500 chars, CC0/PD omitted).
+Modules: `engine` (pipeline) · `maps_3d` (MapLibre) · `motion_gfx` (HTML cards) · `depth_25d` · `virtual_studio` ·
+`audio_genres` · `plates` (Chromium + BT.709 plate clips) · `validate_project` · `selftest`.
+
+### project.json (projects/<slug>/, next to script.txt; reference: `projects/demo_blueprint/`)
+| key | meaning |
+|---|---|
+| `title` | video title (Nepali) |
+| `genre` | `suspense_thriller` · `case_doc` · `japan_life` · `warm_story` (grade, transitions, pacing, music, SFX, theme) |
+| `aroll_mode` | `studio` (RVM cut-out in the virtual studio) · `original` (own background) · `abstract` (v1 grid backdrop) · `none` (faceless: voiceover only) |
+| `studio` | `{"preset": "library_studio"\|"tech_desk_studio"\|"noir_case_studio", "photo": "studio_bg.jpg"\|media key, "photo_query": "commons query", "bokeh": 0–3}` (preset default = genre's) |
+| `captions` | `{"words": [2, 5], "size": 70}` · `deva_digits` true → counters in ०-९ |
+| `cold_open` | `{"hooks": [{"role": "middle", "from": "…", "to": "…"}], "shots": "auto" \| [{"cue": "…", "t": 2.0}], "min": 10, "max": 14, "badge": ["HIGHLIGHTS", "यो भिडियोमा..."]}` — hooks are exact script phrases, voice-cut on the quietest point |
+| `aroll.callouts` | `{"start": [{"cue": "words from start_transcript", "dur": 4.5, "side": "auto", "p": {"kicker", "title" \| "value", "sub", "icon", "count", "unit"}}], "end": [...]}` → frosted 3D glass panels, face-safe third |
+| `media` | `{"key": {"commons": ["query", …], "n": 3, "pexels": "query"}}` — real photos (free licences); `local_media` `{"key": "file in Drive"}`; `media_drop` [name fragments] |
+| `beats` | `[{"cue": "first words of the sentence", "type": "<scene type>", "p": {…}, "max": s, "cues": {"name": "phrase"}}]` in script order |
+| `fill_pool` | `{"default": [media keys]}` B-roll that fills long holds (alternating `scene_25d` / `photo`) |
+| `audio` | overrides: `lufs` −14, `true_peak` −1, `music_lufs` −35.5, `music_gap_lufs` −31, `sfx_db` −20 |
+| `asr_prompt`, `spoken`, `trim`, `sample`, `sources`, `xfade` | as v1 doc.json |
+
+### Scene types (`beats[].type`) — never the same card twice in a row, a new visual every 4–7 s
+| type | p (required **bold**) |
+|---|---|
+| `map_3d_flyover` | **`to`** `{lat, lng, zoom, pitch ≤65, bearing}`, `from` (else auto pull-back), `style` `satellite_3d`·`buildings_3d`·`dark_tactical`, `place` (English, gazetteer check), `kicker`, `label`, `sub`, `year`, `route` `[[lng, lat], …]` \| `"arc"`, `route_kind` road·rail·flight, `distance`, `pins` `[{lat, lng, label}]`, `pin` (default: route end / `to`), `grade` dark·clean, `theme` slate·navy, `terrain` "auto" (on when `to.zoom` ≤ 13) · true · false, `exaggeration`, `antialias` |
+| `scene_25d` | **`key`** (media key with a photo), `move` `dolly_in`·`orbit_left`·`orbit_right`·`crane_up`·`dread_push`, `dof` 0–1, `strength`, `zoom`, `lower_third` `{title, sub}`, `dust`, `light_leak`, `reveal` |
+| `evidence_board` | **`items`** `[{label, note \| key}]` (≤ 8), `links` `[[i, j]]`, `focus` [i], `title`, `board` cork·dark |
+| `document_highlight` | **`highlight`** (exact phrase inside `body`), `body` [paragraphs], `kind` newspaper·official·letter, `masthead`, `date`, `headline`, `color` yellow·red, `mode` marker·circle, `stamp`; or `key` (scan) + `box` [x, y, w, h] |
+| `dossier_card` | **`title`**, `fields` [[label, value]] (typewriter), `photo` (media key), `stamp` CONFIDENTIAL·CASE FILE·FACT, `id`, `kicker`, `timestamp` |
+| `timeline_3d` | **`events`** `[{date, title, sub}]` (≤ 7), `title` |
+| `stat_kinetic` | **`value`**, `from`, `prefix`, `suffix`, `decimals`, `label`, `kicker`, `bars` [{label, value, hi}], `line` [numbers], `meter` {label, value, max, unit, compare} |
+| `split_compare` | **`left`/`right`** `{tag, title, lines, key}`, `mode` compare·before_after·myth_reality, `vs` |
+| `quote_cinema` | **`quote`**, `author`, `role`, `year`, `key` (background photo) |
+| `chapter_title` | **`title`**, `number`, `kicker`, `sub`, `key` |
+| `checklist_pro` | **`items`** [text \| {text, state: cross, strike, dim}], `title` |
+| v1 types | `photo` {key, move, label} · `clip` · `title` · `statement` · `numbered` · `news_highlight` · … (kit/doc_kit.py) |
+Map cost (software WebGL, measured on the 2-core Mac): ~2.4 s/frame flat; 3D terrain ×5 and MSAA ×2.5 — hence
+terrain `auto` and antialias off by default; 4K maps render at 1.5× scale + lanczos (`STUDIO_MAP_SCALE`).
+Maps / cards render once in headless Chromium (frame-exact `seek(t)`, cached plates); no Chromium → maps fall back to a
+static Esri tile mosaic (or a drawn chart offline) with the same push-in/route/pin/label, cards to v1 drawn cards. 2.5D:
+Depth Anything V2 on CUDA (cached 16-bit depth), pseudo-depth multi-layer parallax otherwise. Never crashes on network/GPU.
+
+### Genres (`kit/audio_genres.py`)
+| genre | look / cut | sound |
+|---|---|---|
+| `suspense_thriller` | desaturated teal-black, heavy vignette, glitch cuts, `dread_push`, `dark_tactical` maps, `noir_case_studio` | sub-bass drone + dissonant cluster, heartbeat/clock ticks + stinger on reveals, horror riser, typewriter |
+| `case_doc` | slate/crimson, cuts, `buildings_3d` maps, `noir_case_studio` | pulsing Dm underscore, bass drops on evidence, paper flip, shutter, marker swipe |
+| `japan_life` | navy/teal/gold, flash cuts, `satellite_3d`, `tech_desk_studio` | light Fmaj7 ambient + pentatonic plucks, crisp whooshes, pops, chimes |
+| `warm_story` | amber/charcoal, 10-frame cross-dissolves, `library_studio` | warm pad + felt-piano broken chords, soft swells |
+Semantic scene cues (`reveal pin type stamp swipe flip tick slide hit check node string riser chapter count`) map to each
+genre's sounds (`CUE_MAP`). Levels: voice −14 LUFS, bed −35.5 LUFS under speech / −31 in pauses (VAD ducking), SFX −20 dB,
+master −14 LUFS, true peak ≤ −1 dBTP (4× oversampled limiter, measured + iterated) → `build/audio_levels.txt`.
+
+### Virtual studios (`kit/virtual_studio.py`)
+`library_studio` (wood shelves, amber lamp, monitor, fairy-light bokeh) · `tech_desk_studio` (acoustic panels, teal LED
+strip, dual monitors) · `noir_case_studio` (dark shelves, spotlight cone + haze, evidence board). Drop `studio_bg.jpg` in
+Drive to use your own room. Realism: disc-kernel lens bokeh on HDR practicals, deterministic colour-temperature match,
+light wrap, rim light from the set's practical, drop + contact shadow / AO, monitor pulse + floating bokeh dust. Without
+CUDA there is no matte → v1 soft-blur background (Colab computes RVM resnet50 mattes once, cached in Drive).
+
+### Map coordinate rules (validator enforces)
+- `lat` −90…90, `lng` −180…180, written `lng` (never `lon`); GeoJSON `route` points are **[lng, lat]**.
+- Use the place's own coordinates (station building, square, airport terminal) to 4 decimals; set `place` in English
+  (e.g. "Shinjuku", "Kathmandu") so the gazetteer check (`kit/validate_project.py GAZETTEER`) catches wrong numbers.
+- Cinematic camera: `to.pitch` 55–65, `to.zoom` 15–17 for a building / station, 11–13 for a city, 5–7 for a country;
+  `from` 3–5 zoom levels wider; bearing change ≤ 60°. Continents apart → `"route": "arc"` (great-circle flight path).
+- One map per place the script names; never two maps back to back (put a card or 2.5D photo between).
 
 ## Session protocol (follow exactly, keep it short)
 1. Given a topic, script or voiceover file: if the format isn't stated, ask only

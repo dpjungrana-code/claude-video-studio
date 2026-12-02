@@ -1,0 +1,102 @@
+{
+  "title": "शिन्जुकु स्टेसन: दिनमै ३५ लाख यात्रु, तर ट्रेन किन ढिलो हुँदैन?",
+  "genre": "japan_life",
+  "aroll_mode": "studio",
+  "studio": {"preset": "tech_desk_studio", "bokeh": 1.0},
+  "captions": {"words": [2, 5], "size": 70},
+  "deva_digits": true,
+  "asr_prompt": {
+    "start": "नमस्ते साथीहरू! जापान, टोकियो, शिन्जुकु स्टेसन।",
+    "middle": "शिन्जुकु स्टेसन, टोकियो, नारिता एयरपोर्ट, JR Yamanote Line।",
+    "end": "लाइक, सब्स्क्राइब, कमेन्ट। अर्को भिडियोमा भेटौंला।"
+  },
+  "cold_open": {
+    "enabled": true,
+    "hooks": [
+      {"role": "middle", "from": "हरेक दिन करिब", "to": "आउजाउ गर्छन्।"},
+      {"role": "middle", "from": "तर यति ठूलो", "to": "किन ढिलो हुँदैन?"}
+    ],
+    "shots": "auto",
+    "badge": ["HIGHLIGHTS", "यो भिडियोमा..."]
+  },
+  "aroll": {
+    "matte_model": "resnet50",
+    "callouts": {
+      "start": [
+        {"cue": "सबैभन्दा व्यस्त", "dur": 4.5, "p": {"kicker": "WORLD'S BUSIEST", "value": "३५ लाख", "sub": "दैनिक यात्रु · शिन्जुकु", "icon": "★"}},
+        {"cue": "पहिलो पटक", "dur": 4.2, "p": {"kicker": "FOR YOU", "title": "पहिलो पटक जापान?", "sub": "यो भिडियो तपाईंकै लागि"}}
+      ],
+      "end": [
+        {"cue": "लाइक र", "dur": 4.5, "p": {"kicker": "NEXT", "title": "सब्स्क्राइब गर्नुस्", "sub": "nihongo.junginfojapan.com", "icon": "▶"}}
+      ]
+    }
+  },
+  "media": {
+    "shinjuku_passage": {"commons": ["Shinjuku Station concourse", "Shinjuku Station east exit", "Shinjuku Station platform"], "n": 3},
+    "shinjuku_platform": {"commons": ["Shinjuku Station platform JR", "Tokyo station platform train"], "n": 2},
+    "tokyo_skyline": {"commons": ["Nishi-Shinjuku skyscrapers", "Shinjuku skyline night"], "n": 2},
+    "old_shinjuku": {"commons": ["Shinjuku Station history", "Shinjuku 1930s"], "n": 1}
+  },
+  "media_drop": ["activism", "protest", "demonstration"],
+  "fill_pool": {"default": ["tokyo_skyline", "shinjuku_passage", "shinjuku_platform"]},
+  "beats": [
+    {"cue": "हरेक दिन करिब", "type": "stat_kinetic",
+     "p": {"kicker": "SHINJUKU STATION", "value": 3500000, "label": "दैनिक यात्रु (करिब)", "deva_digits": true}},
+    {"cue": "नेपालको कुल जनसंख्याको", "type": "split_compare",
+     "p": {"left": {"tag": "नेपाल", "title": "करिब ३ करोड जनसंख्या", "lines": ["पूरै देश"]},
+           "right": {"tag": "शिन्जुकु", "title": "दिनमै ३५ लाख यात्रु", "lines": ["एउटै स्टेसन", "झन्डै १/८ भाग"], "key": "shinjuku_passage"},
+           "vs": "VS", "mode": "compare"}},
+    {"cue": "यो हो टोकियोको", "type": "map_3d_flyover", "max": 10,
+     "p": {"style": "satellite_3d", "place": "Shinjuku", "kicker": "SHINJUKU · TOKYO", "label": "शिन्जुकु स्टेसन",
+           "sub": "संसारकै व्यस्त स्टेसन", "year": "1885",
+           "from": {"lat": 36.0, "lng": 138.6, "zoom": 5.2, "pitch": 10, "bearing": -10},
+           "to": {"lat": 35.6896, "lng": 139.7006, "zoom": 15.6, "pitch": 62, "bearing": 24}}},
+    {"cue": "सन् १८८५ मा", "type": "chapter_title",
+     "p": {"number": 1, "kicker": "भाग", "title": "सानो स्टेसनबाट सुरुवात", "sub": "१८८५ – आज", "key": "old_shinjuku"}},
+    {"cue": "सुरुमा दिनमा", "type": "timeline_3d",
+     "p": {"title": "शिन्जुकु स्टेसन", "events": [
+       {"date": "१८८५", "title": "स्टेसन खुल्यो", "sub": "दिनमा ~५० यात्रु"},
+       {"date": "१९२७", "title": "ओदाक्यु लाइन", "sub": "निजी रेल जोडियो"},
+       {"date": "१९५९", "title": "मेट्रो आइपुग्यो", "sub": "मारुनोउची लाइन"},
+       {"date": "२०१६", "title": "बुस्ता शिन्जुकु", "sub": "ठूलो बस टर्मिनल"}]}},
+    {"cue": "आज यहाँ दर्जनभन्दा", "type": "map_3d_flyover",
+     "p": {"style": "buildings_3d", "theme": "navy", "place": "Shinjuku", "kicker": "१२+ लाइन · २००+ निकास", "label": "शिन्जुकुको भूलभुलैया",
+           "to": {"lat": 35.6900, "lng": 139.7003, "zoom": 16.4, "pitch": 60, "bearing": -30},
+           "pins": [{"lat": 35.6909, "lng": 139.6995, "label": "West Exit"}, {"lat": 35.6911, "lng": 139.7020, "label": "East Exit"},
+                    {"lat": 35.6884, "lng": 139.7008, "label": "South Exit"}]}},
+    {"cue": "पहिलो पटक आउने", "type": "scene_25d",
+     "p": {"key": "shinjuku_passage", "move": "orbit_right", "dof": 0.3,
+           "lower_third": {"title": "बाटो बिराउनु सामान्य हो", "sub": "पहिलो पटक आउनेका लागि"}}},
+    {"cue": "नारिता एयरपोर्टबाट", "type": "map_3d_flyover",
+     "p": {"style": "dark_tactical", "place": "Narita", "kicker": "NARITA → SHINJUKU", "label": "करिब ६० किमी",
+           "from": {"lat": 35.7720, "lng": 140.3929, "zoom": 9.6, "pitch": 30, "bearing": 0},
+           "to": {"lat": 35.7100, "lng": 139.9800, "zoom": 9.4, "pitch": 48, "bearing": -18},
+           "route": [[140.3929, 35.7720], [140.1100, 35.7000], [139.8800, 35.6950], [139.7006, 35.6896]],
+           "route_kind": "rail", "distance": true}},
+    {"cue": "यसको रहस्य तीन", "type": "evidence_board",
+     "p": {"title": "किन ढिलो हुँदैन?", "board": "dark", "items": [
+       {"label": "समय", "note": "हरेक २–३ मिनेटमा ट्रेन"},
+       {"label": "रङ + नम्बर", "note": "हरेक लाइनको आफ्नै"},
+       {"label": "लाइन", "note": "कसैले धकेल्दैन"},
+       {"label": "नतिजा", "note": "३५ लाख, बिना अराजकता"}],
+       "links": [[0, 3], [1, 3], [2, 3]], "focus": [3]}},
+    {"cue": "पहिलो, ट्रेन हरेक", "type": "document_highlight",
+     "p": {"kind": "official", "masthead": "रेल सञ्चालन रिपोर्ट", "seal": "鉄", "date": "REF. 2024-0412",
+           "headline": "औसत ढिलाइ: एक मिनेटभन्दा कम",
+           "body": ["व्यस्त समयमा ट्रेन हरेक दुई देखि तीन मिनेटमा प्लेटफर्ममा आइपुग्छ।",
+                    "धेरैजसो दिन ढिलाइ प्रायः एक मिनेटभन्दा कम हुन्छ, र ढिलो भए यात्रुलाई ढिलाइ प्रमाणपत्र दिइन्छ।"],
+           "highlight": "एक मिनेटभन्दा कम", "color": "yellow", "stamp": "FACT"}},
+    {"cue": "दोस्रो, प्लेटफर्ममा", "type": "dossier_card",
+     "p": {"id": "LINE PROFILE", "kicker": "JR EAST", "title": "Yamanote Line", "stamp": "FACT",
+           "fields": [["रङ", "हल्का हरियो"], ["कोड", "JY"], ["शिन्जुकु", "JY 17"], ["आवृत्ति", "हरेक २–४ मिनेट"]],
+           "timestamp": "TOKYO · 35.6896 N 139.7006 E", "photo": "shinjuku_platform"}},
+    {"cue": "तेस्रो, यात्रुहरू", "type": "scene_25d",
+     "p": {"key": "shinjuku_platform", "move": "dolly_in", "dof": 0.35,
+           "lower_third": {"title": "लाइनमा उभिनु = नियम होइन, बानी", "sub": "प्लेटफर्मको भुइँमा चिन्ह"}}},
+    {"cue": "त्यसैले अर्को पटक", "type": "checklist_pro",
+     "p": {"title": "शिन्जुकुमा नहराउने ३ उपाय", "items": [
+       {"text": "लाइनको रङ हेर्नुस्"}, {"text": "स्टेसन नम्बर हेर्नुस् (JY 17)"}, {"text": "भीडसँगै बग्नुस्, नरोकिनुस्"}]}},
+    {"cue": "किनकि यहाँ नियमभन्दा", "type": "quote_cinema",
+     "p": {"quote": "यहाँ नियमभन्दा ठूलो कुरा, एकअर्काको समयको सम्मान हो।", "author": "शिन्जुकुको पाठ", "key": "tokyo_skyline"}}
+  ]
+}

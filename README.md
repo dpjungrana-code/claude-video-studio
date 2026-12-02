@@ -25,7 +25,26 @@ Final renders encode with the Mac's VideoToolbox (`--encoder x264` for libx264 C
 
 Full conventions for working in this repo: see `CLAUDE.md`.
 
-## Documentary pipeline + Google Colab Pro (`projects/jlpt_exam`)
+## v2 Universal Documentary Factory (any genre, zero coding)
+
+Nepali script + a 2-line note → `/new-video <slug>` in Claude Code writes `projects/<slug>/{script.txt, project.json,
+youtube_meta.md}` and validates it → `colab/render_studio.ipynb` (set `PROJECT`, `EXPORT_RES`, `PREVIEW_TEST`) renders
+`[cold open] → [you, in a virtual studio] → [documentary] → [ending]` in native 4K.
+
+| piece | what |
+|---|---|
+| `run_project.py` | `python3 run_project.py --project <slug> --stages transcribe,align,check_sync,fetch,preview,render [--sample] [--res 4k]` |
+| `kit/maps_3d.py` | 3D satellite / extruded-building / tactical map flyovers (MapLibre GL + Esri imagery + AWS terrain + OpenFreeMap, no keys), static fallback |
+| `kit/depth_25d.py` | 2.5D depth parallax (Depth Anything V2 on GPU, pseudo-depth on CPU): dolly, orbit, crane, dread push |
+| `kit/virtual_studio.py` | 3 studio sets (or your `studio_bg.jpg`) behind the RVM cut-out: lens bokeh, light wrap, rim, shadows, glass callouts |
+| `kit/motion_gfx.py` | HTML/SVG motion graphics: evidence board, document highlight, dossier, 3D timeline, kinetic stats, split compare, cinematic quote, chapter title, checklist |
+| `kit/audio_genres.py` | 4 genres (suspense_thriller, case_doc, japan_life, warm_story): grade, transitions, music bed, SFX; −14 LUFS / −1 dBTP master |
+| `kit/validate_project.py` | schema, cues, pacing, coordinates, media, fonts — 0 errors before any render |
+| `kit/selftest.py` | `python3 run_project.py --selftest /tmp/x`: one map frame, one 2.5D frame, studio composites, a card, a genre mix |
+
+Full schema: `CLAUDE.md` → "v2 Universal Documentary Factory"; reference project: `projects/demo_blueprint/`.
+
+## Documentary pipeline v1 + Google Colab Pro (`projects/jlpt_exam`, kept as the working archive)
 
 Real-face intro/outro + a documentary middle on a voiceover: real photos (Wikimedia Commons, free
 licenses, credits logged), optional Pexels B-roll, Playwright page callouts, and fresh 2.5D motion
