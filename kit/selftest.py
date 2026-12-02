@@ -248,6 +248,37 @@ def run(out_dir, res="1080p"):
         return "%.1f LUFS, %.1f dBTP, %s voice, %.1fs" % (L, TP, "edge-tts" if made else "synthetic", dur)
     step("genre_mix", t5_)
 
+    # 6 -- v2.1: 2.5D SVG scene (English + Japanese) + word-by-word karaoke caption
+    def t6_():
+        from kit import karaoke as KA
+        from kit import lang as LG
+        from kit import svg_scenes as SV
+        keep = (PL.FONT_STACK, PL.EXTRA_CSS)
+        LG.apply("en")
+        KA.configure({"size": 62})
+        th = dict(AG.THEMES["suspense_thriller"], bg0="#070B14", accent="#00E676", alert="#EF4444", gold="#F59E0B")
+        sc = dict(type="dokkai_shikashi_highlight", dur=8.0, i=6, p={}, cues={"swipe": 2.0, "trap": 3.4, "true": 5.0})
+        if PL.have_browser():
+            key = PL.key_of("selftest", SV.spec(sc, th), W)
+            _h, path = SV.render_plate(sc, th, {}, os.path.join(cache, "plates", key + ".mp4"), key, W, H,
+                                       os.path.join(cache, "plates"), times=[6.2])
+            img = PL.PlateReader(path, W, H).frame(0)
+            how = "chromium svg"
+        else:
+            img = D.render(SV.fallback_scene(sc), 6.2, 148, {})
+            how = "doc_kit fallback"
+        AG.grade(img, "suspense_thriller", strength=0.45)
+        D.doc_finish(img, 12, grain=0.014, strength=0.55)
+        u8 = D.to_u8(img)
+        cap = dict(text="The author's TRUE opinion comes", t0=5.6, t1=7.6,
+                   words=[["The", 5.6, 5.75], ["author's", 5.75, 6.1], ["TRUE", 6.1, 6.4], ["opinion", 6.4, 6.8], ["comes", 6.8, 7.1]])
+        KA.burn(u8, cap, 6.2)
+        LG.LANG["v"] = "ne"
+        PL.FONT_STACK, PL.EXTRA_CSS = keep                         # leave the process as it was
+        _save(os.path.join(out_dir, "6_svg_karaoke.png"), u8)
+        return "%s + karaoke (latin %s, jp %s)" % (how, os.path.basename(LG.ttf("latin")[0]), os.path.basename(LG.ttf("jp")[0]))
+    step("svg_karaoke", t6_)
+
     txt = "\n".join(report) + "\n%d/%d OK in %.0fs (%dx%d)\n" % (len(report) - len(failed), len(report),
                                                                   time.time() - t_all, W, H)
     open(os.path.join(out_dir, "selftest.txt"), "w").write(txt)

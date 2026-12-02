@@ -22,8 +22,10 @@ Media folder (`--work`; Colab `MyDrive/claude_video_media/<slug>/`): `starting.*
 `ending.*`, optional `studio_bg.jpg`, `align_pins.json`, user-edited `start_transcript.txt` / `end_transcript.txt`
 (created from whisper ONLY if missing, never overwritten). Outputs + caches land there: `cache/{matte,maps,gfx,depth,
 callouts}` (content-hash keys → unchanged scenes never re-render), `aligned/sync_audit.txt`, `preview_sheet.png`,
-`<slug>_preview_1080p.mp4`, `<slug>_final[_4k].mp4`, `credits.txt` (< 1,500 chars, CC0/PD omitted).
-Modules: `engine` (pipeline) · `maps_3d` (MapLibre) · `motion_gfx` (HTML cards) · `depth_25d` · `virtual_studio` ·
+`<slug>_preview_1080p.mp4`, `<slug>_final[_4k].mp4`, `credits.txt` (< 1,500 chars, CC0/PD omitted), `chapters.txt`
+(YouTube chapters from the rendered timeline).
+Modules: `engine` (pipeline) · `maps_3d` (MapLibre) · `motion_gfx` (HTML cards) · `svg_scenes` (2.5D SVG scenes, outro,
+pop-up) · `karaoke` (word captions) · `lang` (English / Japanese fonts + ASR text) · `depth_25d` · `virtual_studio` ·
 `audio_genres` · `plates` (Chromium + BT.709 plate clips) · `validate_project` · `selftest`.
 
 ### project.json (projects/<slug>/, next to script.txt; reference: `projects/demo_blueprint/`)
@@ -62,6 +64,29 @@ terrain `auto` and antialias off by default; 4K maps render at 1.5× scale + lan
 Maps / cards render once in headless Chromium (frame-exact `seek(t)`, cached plates); no Chromium → maps fall back to a
 static Esri tile mosaic (or a drawn chart offline) with the same push-in/route/pin/label, cards to v1 drawn cards. 2.5D:
 Depth Anything V2 on CUDA (cached 16-bit depth), pseudo-depth multi-layer parallax otherwise. Never crashes on network/GPU.
+
+### v2.1: English · karaoke · 100 % digital (all optional; Nepali projects behave exactly as before)
+Reference: `projects/jlpt_tips_en/` (English faceless, `digital_only`, karaoke, `suspense_thriller` + emerald theme).
+| key | meaning |
+|---|---|
+| `language` | `ne` (default) · `en`: Whisper language, ASR digits → words before alignment, `.`/`:`/`;` end sentences, Latin-first page fonts (Montserrat / Inter, Noto Sans JP for kana/kanji: OFL TTFs fetched once to `~/.cache/claude_video/fonts/en`) |
+| `caption_style` | `classic` (default) · `karaoke`: 3–5 word frosted pill, spoken word emerald (gold for ALL-CAPS emphasis / `gold_words`); `captions` keys `size y max_w active gold gold_words acronyms` |
+| `media_mode` | `stock` (default) · `digital_only`: no Wikimedia / Pexels fetch, validator rejects `media` and photo / `scene_25d` beats without `local_media` |
+| `theme` / `look` | colour overrides of the genre theme (`bg0 accent accent2 hl alert gold …`) · grade / finish / grain strengths (1.0 = genre default) |
+| `brand` | `{name, handle, url, comment, logo: "logo.png", channel: "channel_subscribe.png", crop_top: "auto", button: "auto"}`: the channel screenshot is auto-detected (any other image in the media folder), the browser / YouTube top bar is cropped (detected edge, 11.5 % fallback), the Subscribe button is found (fallback x 23 % y 80 %); missing files → vector card |
+| `overlays` | `[{"type": "subscribe_popup", "cue": "…", "dur": 3.2, "x": 40, "y": 640}]`: 3 s logo + Subscribe → Subscribed + bell lower third (clear of captions) |
+| beat `chapter` · `chapter_intro` | extra YouTube chapter labels (`chapter_title` / `chapter_hit` scenes are chapters automatically) |
+2.5D SVG scene types (`kit/svg_scenes.py`; beat `cues: {"name": "spoken phrase"}` put the key moment on the voice):
+`kinetic_text` (**lines**, kicker, accent, icon, radar) · `marks_spike` (spike) · `jlpt_ladder` (n5…n1) · `red_card_hazard`
+(flip; `start: red`) · `phone_alarm` (red) · `power_off_toggle` (off, alarm) · `watch_compare` (ok, ban) · `exam_desk` (ban) ·
+`dokkai_scanner` (mode panic|question_first; stop | clue) · `dokkai_shikashi_highlight` (swipe, trap, true) ·
+`dokkai_tsumari_funnel` (collapse) · `dokkai_wakedewanai_flip` (flip) · `quiz_hud` (stage passage|reveal; shikashi) ·
+`quiz_countdown` (two, one) · `audio_once` (rewind) · `choice_scan` (scan, keys) · `shorthand_notepad` (short, cross) ·
+`three_second_rule` (guess, forget) · `panic_domino` (reset) · `omr_sheet` (mode stop|fill; stop) · `countdown_72h` (cram) ·
+`sleep_battery` (hours, drink) · `survival_checklist` (i1…i5; `locked` teaser) · `chapter_hit` · `subscribe_outro`
+(mock, sub, comment, goukaku, final). Plates cache in `cache/plates/`, keyed by content + template source hash; keep
+scene content above y ≈ 850 (design px) so it never meets the caption pill. New SFX: `mouse_click bell_chime
+phone_buzz alarm beep radar_ping card_slam glass_crack buzzer power_down denied`.
 
 ### Genres (`kit/audio_genres.py`)
 | genre | look / cut | sound |

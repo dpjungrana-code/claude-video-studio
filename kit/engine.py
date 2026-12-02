@@ -41,6 +41,8 @@ from kit import doc_kit as D                                 # noqa: E402
 from kit import align_text as AL                             # noqa: E402
 from kit import audio_genres as AG                           # noqa: E402
 from kit import plates as PL                                 # noqa: E402
+from kit import lang as LG                                   # noqa: E402
+from kit import svg_scenes as SV                             # noqa: E402
 
 FPS = D.FPS
 SR = D.SR
@@ -50,13 +52,15 @@ MEDIA_EXT = {".mov", ".mp4", ".m4v", ".mkv", ".webm", ".m4a", ".wav", ".mp3", ".
 MAP_TYPES = ("map_3d_flyover",)
 GFX_TYPES = ("evidence_board", "document_highlight", "dossier_card", "timeline_3d", "stat_kinetic", "split_compare",
              "quote_cinema", "chapter_title", "checklist_pro")
-V2_TYPES = MAP_TYPES + ("scene_25d",) + GFX_TYPES
+SVG_TYPES = SV.TYPES                                          # 2.5D animated SVG scenes (kit/svg_scenes.py)
+V2_TYPES = MAP_TYPES + ("scene_25d",) + GFX_TYPES + SVG_TYPES
 V1_TYPES = tuple(D.RENDERERS)
 ALL_TYPES = V2_TYPES + V1_TYPES
 MAXLEN = dict(photo=5.0, clip=5.5, title=5.0, statement=5.5, numbered=5.5, news_highlight=7.5, keyword_spotlight=16.0,
               omr_animation=13.0, exam_checklist=8.0, calendar_countdown=8.0, map_3d_flyover=7.5, scene_25d=6.5,
               evidence_board=8.0, document_highlight=7.5, dossier_card=7.5, timeline_3d=10.0, stat_kinetic=7.0,
               split_compare=7.5, quote_cinema=8.0, chapter_title=4.5, checklist_pro=8.5)
+MAXLEN.update({t: SV.MAXLEN.get(t, 8.0) for t in SVG_TYPES})
 ENGINE_VER = "v2.0"
 
 # ====================================================================== configuration
@@ -81,6 +85,13 @@ DEFAULTS = {
               "topic": "", "callouts": {"start": [], "end": []}},
     "media": {}, "media_drop": [], "captures": {}, "fill_pool": {}, "beats": [],
     "depth": {"model": "small"}, "deva_digits": False,
+    # v2.1 (all optional; defaults keep the Nepali / stock-photo behaviour unchanged)
+    "media_mode": "stock",          # "digital_only": no Wikimedia / Pexels fetch, no stock credits
+    "caption_style": "classic",     # "karaoke": word-by-word highlight (kit/karaoke.py)
+    "overlays": [],                 # [{"type": "subscribe_popup", "cue": "...", "dur": 3.2}]
+    "brand": {},                    # logo / channel screenshot / handle / url for subscribe_outro + pop-up
+    "theme": {},                    # colour overrides of the genre theme (bg0, accent, alert, gold, ...)
+    "look": {"grade": 1.0, "finish": 1.0, "grain": 0.022},
 }
 CFG = {}
 PROJ = None                      # projects/<slug> folder (project.json, script.txt)
@@ -110,9 +121,37 @@ def load_project(path):
     cfg["output"] = cfg.get("output") or "%s_final.mp4" % cfg["slug"]
     CFG.clear()
     CFG.update(cfg)
+    _lang_setup()
     PROJ = os.path.dirname(os.path.abspath(path))
     os.environ["STUDIO_PROJECT"] = os.path.abspath(path)
     return CFG
+
+
+def _lang_setup():
+    """Language fonts for the HTML plates + karaoke caption style (main process and every worker)."""
+    LG.apply(CFG.get("language", "ne"))
+    if karaoke():
+        from kit import karaoke as KA
+        KA.configure(CFG.get("captions"))
+
+
+def karaoke():
+    return CFG.get("caption_style") == "karaoke"
+
+
+def digital_only():
+    return CFG.get("media_mode") == "digital_only"
+
+
+def theme():
+    """Genre theme + project.json "theme" overrides (unchanged dict when there are none)."""
+    th = AG.THEMES[CFG["genre"]]
+    ov = CFG.get("theme") or {}
+    return dict(th, **ov) if ov else th
+
+
+def look(k):
+    return float((CFG.get("look") or {}).get(k, DEFAULTS["look"][k]))
 
 
 def roles():
@@ -148,6 +187,7 @@ class Paths:
         self.clips = os.path.join(self.build, "sync_clips")
         for d in (self.build, self.tr, self.al, self.cache):
             os.makedirs(d, exist_ok=True)
+        PL_P["P"] = self
 
     def transcript_txt(self, role):
         return os.path.join(self.work, "%s_transcript.txt" % role)
@@ -263,7 +303,8 @@ def _asr(P, role):
     p = os.path.join(P.tr, "%s.words.json" % role)
     if not os.path.exists(p):
         sys.exit("no transcript for %s: run the `transcribe` stage first" % role)
-    return [(w["w"], w["t0"], w["t1"]) for w in json.load(open(p, encoding="utf-8"))["words"]]
+    asr = [(w["w"], w["t0"], w["t1"]) for w in json.load(open(p, encoding="utf-8"))["words"]]
+    return LG.norm_asr(asr) if CFG.get("language") == "en" else asr
 
 
 def _lines_from_asr(asr, gap=0.7):
@@ -343,6 +384,8 @@ def stage_align(a, P):
         else:
             ensure_transcript(P, role, asr)
             words, secs = AL.script_words(read_text(P.transcript_txt(role)))
+        if CFG.get("language") == "en":
+            words = LG.resplit(words)                     # '.' ':' ';' end English sentences
         pins, bad = AL.resolve_pins(words, pins_all.get(role))
         for b in bad:
             print("  %s: %s" % (role, b))
@@ -546,12 +589,15 @@ def build_timeline(P, limit=None, verbose=True, limits=None, sample=False, plate
             a_, b_ = c["t0"] - t_in, min(c["t1"] - t_in, L)
             if b_ > 0.05 and a_ < L - 0.05:
                 caps.append(dict(text=c["text"], t0=max(0.0, a_), t1=b_))
+                if karaoke():
+                    caps[-1]["words"] = [[w["w"], round(w["t0"] - t_in, 3), round(w["t1"] - t_in, 3)] for w in c["words"]]
         rec[role] = dict(role=role, name=role, src=src[role], t_in=t_in, n=n, words=words, caps=caps, segs=segs,
                          limited=bool(limits.get(role)), al_words=al["words"], video=has_video(src[role]),
                          sections=al.get("sections", []))
     mid = rec["middle"]
     media = media_index(P)
     mid["scenes"] = plan_scenes(mid, CFG.get("beats", []), media)
+    mid["overlays"] = plan_overlays(mid)
     for role in ("start", "end"):
         if role in rec:
             rec[role]["callouts"] = plan_callouts(rec[role])
@@ -590,7 +636,7 @@ def sample_windows(mid, win, nwin):
     the first motion card (then anything else), each `win` seconds, in time order."""
     sc = mid["scenes"]
     picks = []
-    for cat in (MAP_TYPES, ("scene_25d",), GFX_TYPES):
+    for cat in (MAP_TYPES, ("scene_25d",) + SVG_TYPES, GFX_TYPES):
         s = next((x for x in sc if x["type"] in cat and x["i"] not in picks), None)
         if s:
             picks.append(s["i"])
@@ -627,14 +673,21 @@ def _window(mid, a, b, k):
             scenes.append(c)
     caps = [dict(c, t0=max(0.0, c["t0"] - a / FPS), t1=min(c["t1"], b / FPS) - a / FPS) for c in mid["caps"]
             if c["t1"] > a / FPS and c["t0"] < b / FPS]
+    for c in caps:
+        if c.get("words"):
+            c["words"] = [[w, round(x - a / FPS, 3), round(y - a / FPS, 3)] for w, x, y in c["words"]]
     words = [dict(w, t0=w["t0"] - a / FPS, t1=w["t1"] - a / FPS) for w in mid["words"] if a / FPS <= w["t0"] < b / FPS]
+    ovs = [dict(o, t0=o["t0"] - a / FPS, t1=o["t1"] - a / FPS) for o in mid.get("overlays") or []
+           if o["t1"] > a / FPS and o["t0"] < b / FPS]
     return dict(mid, name="middle_w%d" % k, t_in=mid["t_in"] + a / FPS, n=b - a, scenes=scenes, caps=caps, words=words,
-                win_off=a)
+                win_off=a, overlays=ovs)
 
 
 # ---------------------------------------------------------------------- cold open
-COLD_PRIORITY = ("map_3d_flyover", "evidence_board", "stat_kinetic", "document_highlight", "dossier_card", "scene_25d",
-                 "split_compare", "timeline_3d", "quote_cinema", "checklist_pro", "chapter_title") + V1_TYPES
+COLD_PRIORITY = ("map_3d_flyover", "red_card_hazard", "marks_spike", "kinetic_text", "phone_alarm", "quiz_countdown",
+                 "evidence_board", "stat_kinetic", "document_highlight", "dossier_card", "scene_25d",
+                 "split_compare", "timeline_3d", "quote_cinema", "checklist_pro", "chapter_title") + V1_TYPES + \
+    tuple(t for t in SVG_TYPES if t not in ("red_card_hazard", "marks_spike", "kinetic_text", "phone_alarm", "quiz_countdown"))
 
 
 def pick_hooks(rec, C):
@@ -728,7 +781,8 @@ def cold_scenes(mid):
                 if sc:
                     out.append(dict(scene=sc, lt0=s.get("t", sc["dur"] * 0.6), kw=s.get("kw", [])))
             elif s.get("type"):
-                sc = dict(type=s["type"], p=s.get("p", {}), dur=s.get("dur", 6.0), i=900 + len(out), cues={})
+                sc = dict(type=s["type"], p=s.get("p", {}), dur=s.get("dur", 6.0), i=900 + len(out),
+                          cues={k: float(v) for k, v in (s.get("cues") or {}).items()})
                 out.append(dict(scene=sc, lt0=s.get("t", 2.0), kw=s.get("kw", [])))
         if out:
             return out
@@ -761,7 +815,9 @@ def plan_cold(rec, mid):
         print("  cold open: no scenes to show -> skipped")
         return None
     lead, gap, maxp = C.get("lead", 0.35), C.get("hook_gap", 0.3), C.get("max_pause", 0.22)
-    lo, hi = C.get("min", 10.0), C.get("max", 14.0)
+    st = C.get("sting") or None                                    # riser -> dead silence -> drop + title flash
+    sl = (float(st.get("silence", 0.2)) + float(st.get("hold", 1.0))) if st else 0.0
+    lo, hi = C.get("min", 10.0) - sl, C.get("max", 14.0) - sl
     burst = C.get("burst", 3.4)
     while True:
         pieces, words, cur = [], [], lead
@@ -775,14 +831,27 @@ def plan_cold(rec, mid):
         print("  cold open: %.1fs with %d hooks > %.0fs -> dropping the last hook" % (vend + burst, len(hooks), hi))
         hooks = hooks[:-1]
     burst = min(max(burst, lo - vend), max(C.get("burst_min", 3.0), hi - vend))
-    total = vend + burst
+    mont = vend + burst
+    total = mont + sl
     n = int(round(total * FPS))
-    cw = CFG["captions"]["words"]
-    caps = [dict(text=c["text"], t0=c["t0"], t1=min(c["t1"], vend)) for c in AL.captions(words, cw[0], cw[1])]
-    shots = _cold_shots(C, reel, n / FPS, vend, words)
+    cw = C.get("caption_words") or CFG["captions"]["words"]
+    mc = C.get("caption_chars")
+    caps = [dict(text=c["text"], t0=c["t0"], t1=min(c["t1"], vend)) for c in AL.captions(words, cw[0], cw[1], max_chars=mc)]
+    if karaoke():
+        for c, cc in zip(caps, AL.captions(words, cw[0], cw[1], max_chars=mc)):
+            c["words"] = [[w["w"], round(w["t0"], 3), round(w["t1"], 3)] for w in cc["words"]]
+    nm = int(round(mont * FPS))
+    shots = _cold_shots(C, reel, nm / FPS, vend, words)
+    sting = None
+    if st:
+        sp = dict(st, silence=float(st.get("silence", 0.2)))
+        reel = reel + [dict(scene=dict(type="title_sting", p=sp, dur=(n - nm) / FPS, i=950, cues={}), lt0=0.0, kw=[])]
+        shots.append(dict(ref=len(reel) - 1, lt0=0.0, t0=nm / FPS, t1=n / FPS, f0=nm, f1=n, burst=False, sting=True))
+        sting = dict(t0=nm / FPS, silence=sp["silence"], hold=(n - nm) / FPS - sp["silence"])
     return dict(role="cold", name="cold", src=None, t_in=0.0, n=n, words=words, caps=caps, pieces=pieces, vend=vend,
                 video=True, hooks=[" ".join(w["w"] for w in h["words"]) for h in hooks], reel=reel,
-                plan=dict(shots=shots, dur=n / FPS, badge=C.get("badge", ["HIGHLIGHTS", "यो भिडियोमा..."])))
+                plan=dict(shots=shots, dur=n / FPS, mont=nm / FPS, sting=sting, glitch=bool(C.get("glitch")),
+                          badge=C.get("badge", ["HIGHLIGHTS", "यो भिडियोमा..."])))
 
 
 def _cold_shots(C, reel, total, vend, words):
@@ -793,12 +862,20 @@ def _cold_shots(C, reel, total, vend, words):
         burst = t >= vend - 0.05
         lo, hi = C.get("burst_cut", cut["burst_cut"]) if burst else C.get("voice_cut", cut["voice_cut"])
         L = float(rng.uniform(lo, hi))
-        if not burst and t + L > vend - 0.25:
+        if not burst and C.get("snap_hooks"):                     # cuts land on hook starts, no sliver cuts
+            starts = sorted({w["t0"] for w in words if w["s"] >= 100000 and w is next(
+                x for x in words if x["s"] // 100000 == w["s"] // 100000)})
+            seg_end = next((h - 0.04 for h in starts if h - 0.04 > t + 0.3), vend)
+            rem = seg_end - t
+            L = rem if rem < max(hi + 0.15, 2 * lo) else (rem / 2 if rem < lo + hi else L)
+        elif not burst and t + L > vend - 0.25:
             L = vend - t
+        elif burst and C.get("snap_hooks") and total - t < lo + hi:
+            L = total - t if total - t <= hi + 0.2 else (total - t) / 2
         L = min(L, total - t)
         said = " ".join(w["w"] for w in words if t - 0.2 <= w["t0"] < t + L).lower()
-        hit = [k for k, s in enumerate(reel) if k != prev and any(kw.lower() in said for kw in s.get("kw", []))
-               and use.get(k, 0) < 2]
+        hit = [k for k, s in enumerate(reel) if (k != prev or C.get("snap_hooks")) and use.get(k, 0) < 2
+               and any(kw.lower() in said for kw in s.get("kw", []))]
         if hit:
             k = hit[0]
         else:
@@ -845,6 +922,36 @@ def plan_callouts(p):
         nxt = out[k + 1]["t0"] if k + 1 < len(out) else dur
         co["t1"] = min(co["t0"] + co.pop("hold"), nxt - 0.2, dur - 0.15)
     return [co for co in out if co["t1"] - co["t0"] >= 1.0]
+
+
+def plan_overlays(p):
+    """project.json "overlays" -> [{type, t0, t1, p, x, y}] on the documentary (middle) timeline."""
+    out = []
+    dur = p["n"] / FPS
+    for o in CFG.get("overlays") or []:
+        i = _find(p["words"], o["cue"], 0) if o.get("cue") else None
+        if i is not None:
+            t0 = p["words"][i]["t0"] + o.get("offset", 0.0)
+        elif "at" in o:
+            t0 = float(o["at"])
+        else:
+            print("  overlay %s: cue %r not found (skipped)" % (o.get("type"), o.get("cue")))
+            continue
+        t1 = min(dur - 0.1, t0 + float(o.get("dur", 3.2)))
+        if t1 - t0 >= 1.0:
+            out.append(dict(type=o.get("type", "subscribe_popup"), t0=round(t0, 3), t1=round(t1, 3), p=o.get("p", {}),
+                            x=o.get("x", 40), y=o.get("y", 640)))
+    return out
+
+
+_BRAND = {}
+
+
+def brand_assets(P):
+    """logo.png + channel screenshot (auto-detected) of the media folder, prepared once per run."""
+    if "a" not in _BRAND:
+        _BRAND["a"] = SV.assets(P.work, P.cache, CFG.get("brand"))
+    return _BRAND["a"]
 
 
 ZONE = {"left": (0.03, 0.34), "right": (0.66, 0.97)}
@@ -929,6 +1036,8 @@ def plan_scenes(mid, beats, media=None):
                 bt, bp = "statement", dict(lines=[bp.get("label") or CFG.get("title", "")[:40]], size=96)
         sc = dict(type=bt, p=bp, t0=t0, w0=i, fill=b.get("fill"), max=b.get("max"), cue_words=b.get("cues", {}),
                   sec=words[i].get("sec", 0) if words else 0, cue=b.get("cue", ""))
+        if b.get("chapter"):
+            sc["chapter"] = b["chapter"]                          # YouTube chapter label (chapters.txt)
         out.append(sc)
     if not out:
         out = [dict(type="photo", p={}, t0=0.0, w0=0, cue_words={}, sec=0)]
@@ -1017,6 +1126,11 @@ def media_index(P):
 
 
 def stage_fetch(a, P):
+    if digital_only():
+        print("media: media_mode digital_only -> no Wikimedia / Pexels downloads (motion graphics, maps and SVG scenes only)")
+        if CFG.get("media"):
+            print("  (project.json 'media' entries are ignored in digital_only mode)")
+        return
     from kit.media_fetch import fetch_plan
     plan = dict(CFG.get("media", {}))
     if not a.no_capture:
@@ -1042,7 +1156,9 @@ def _plate_path(P, kind, key):
 
 
 def plate_key(sc, media):
-    th = AG.THEMES[CFG["genre"]]
+    th = theme()
+    if sc["type"] in SVG_TYPES:
+        return "plates", PL.key_of(SV.spec(sc, th, brand_assets(PL_P["P"])), W)
     if sc["type"] in MAP_TYPES:
         from kit import maps_3d as M
         return "maps", PL.key_of(M.spec(sc, th), W)
@@ -1068,13 +1184,20 @@ def _all_scenes(TL):
 
 def _plate_kind(sc, cuda):
     ty = sc["type"]
-    return ty in MAP_TYPES + GFX_TYPES or (ty == "scene_25d" and cuda)
+    return ty in MAP_TYPES + GFX_TYPES + SVG_TYPES or (ty == "scene_25d" and cuda)
+
+
+PL_P = {"P": None}                                                 # Paths of this run (brand assets for plate keys)
 
 
 def _render_plate(sc, kind, key, path, media, P, times=None, log=print):
     """-> plate path (maps never raise: they fall back to the static map)."""
     from kit import depth_25d as DZ
-    th = AG.THEMES[CFG["genre"]]
+    th = theme()
+    if kind == "plates":
+        if not PL.have_browser():
+            return None
+        return SV.render_plate(sc, th, brand_assets(P), path, key, W, H, os.path.join(P.cache, "plates"), times=times, log=log)[1]
     if kind == "maps":
         from kit import maps_3d as M
         return M.render_plate(sc, th, path, key, W, H, os.path.join(P.cache, "maps"), times=times, log=log)[1]
@@ -1191,6 +1314,7 @@ def _init(media, cfg, proj, work):
     CFG.clear()
     CFG.update(cfg)
     PROJ, P_WORK = proj, work
+    _lang_setup()
     os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 
@@ -1211,6 +1335,8 @@ def render_scene(sc, t, f, media, cache):
     elif ty in GFX_TYPES:
         from kit import motion_gfx as G
         img = D.render(G.fallback_scene(sc), t, f, media)
+    elif ty in SVG_TYPES:
+        img = D.render(SV.fallback_scene(sc), t, f, media)
     elif ty in MAP_TYPES:                                          # no plate at all (preview without browser)
         from kit import maps_3d as M
         tmp = os.path.join(cache, "maps", "still_%s.mp4" % PL.key_of(sc.get("p"), round(t, 2), W))
@@ -1242,31 +1368,77 @@ def _transition(img, sc, k, media, cache):
         a = 0.55 * (1 - u) ** 1.5
         return img * (1 - a) + a * np.array([1.0, 0.97, 0.92], np.float32)
     if kind == "glitch":
-        import cv2
-        s = int((1 - u) * 18 * W / 1920)
-        out = img.copy()
-        out[..., 0] = np.roll(img[..., 0], s, axis=1)
-        out[..., 2] = np.roll(img[..., 2], -s, axis=1)
-        rng = np.random.RandomState(sc.get("i", 0) * 31 + k)
-        for _ in range(6):
-            y = rng.randint(0, H - 40)
-            h = rng.randint(6, max(8, H // 30))
-            out[y:y + h] = np.roll(out[y:y + h], rng.randint(-60, 60) * W // 1920, axis=1)
-        out *= 0.85 + 0.15 * u
-        _ = cv2
-        return out
+        return _glitch(img, u, sc.get("i", 0) * 31 + k)
     if kind == "dip":
         return img * (0.25 + 0.75 * u)
     return img
 
 
-def _finish_frame(img, f, caps, t, size, grade_strength=1.0):
-    AG.grade(img, CFG["genre"], strength=grade_strength)
-    D.doc_finish(img, f)
+def _glitch(img, u, seed):
+    """Digital glitch (RGB split + torn slices) fading out as u -> 1."""
+    s = int((1 - u) * 18 * W / 1920)
+    out = img.copy()
+    out[..., 0] = np.roll(img[..., 0], s, axis=1)
+    out[..., 2] = np.roll(img[..., 2], -s, axis=1)
+    rng = np.random.RandomState(seed)
+    for _ in range(6):
+        y = rng.randint(0, H - 40)
+        h = rng.randint(6, max(8, H // 30))
+        out[y:y + h] = np.roll(out[y:y + h], rng.randint(-60, 60) * W // 1920, axis=1)
+    out *= 0.85 + 0.15 * u
+    return out
+
+
+def _finish_frame(img, f, caps, t, size, grade_strength=1.0, overlays=None):
+    AG.grade(img, CFG["genre"], strength=grade_strength * look("grade"))
+    D.doc_finish(img, f, grain=look("grain"), strength=look("finish"))
     c = _cap_at(caps, t)
+    if not karaoke() and not overlays:
+        if c:
+            D.burn_caption(img, c["text"], 0.55 if t - c["t0"] < 3 / FPS else 1.0, D.CAP_Y, size)
+        return D.to_u8(img)
+    u8 = D.to_u8(img)
+    for ov in overlays or []:
+        _ov_blit(u8, ov, t)
     if c:
-        D.burn_caption(img, c["text"], 0.55 if t - c["t0"] < 3 / FPS else 1.0, D.CAP_Y, size)
-    return D.to_u8(img)
+        if karaoke():
+            from kit import karaoke as KA
+            KA.burn(u8, c, t)
+        else:
+            D.burn_caption_u8(u8, c["text"], 0.55 if t - c["t0"] < 3 / FPS else 1.0, D.CAP_Y, size)
+    return u8
+
+
+_OVC = {}
+
+
+def _ov_blit(u8, ov, t):
+    """Composite one RGBA overlay frame (subscribe pop-up) onto a uint8 frame (design x/y -> px)."""
+    import cv2
+    fr = ov.get("frames")
+    if not fr:
+        return
+    d, m = fr
+    k = int((t - ov["t0"]) * FPS)
+    if k < 0 or k >= m["n"]:
+        return
+    key = (d, k)
+    if key not in _OVC:
+        if len(_OVC) > 160:
+            _OVC.clear()
+        im = cv2.imread(os.path.join(d, "%03d.png" % k), cv2.IMREAD_UNCHANGED)
+        _OVC[key] = cv2.cvtColor(im, cv2.COLOR_BGRA2RGBA) if im is not None and im.ndim == 3 and im.shape[2] == 4 else None
+    im = _OVC[key]
+    if im is None:
+        return
+    s = W / 1920.0
+    x, y = int(ov.get("x", 40) * s), int(ov.get("y", 640) * s)
+    h, w = min(im.shape[0], H - y), min(im.shape[1], W - x)
+    if h <= 0 or w <= 0:
+        return
+    a = im[:h, :w, 3:4].astype(np.float32) * (1 / 255.0)
+    reg = u8[y:y + h, x:x + w].astype(np.float32)
+    u8[y:y + h, x:x + w] = (im[:h, :w, :3].astype(np.float32) * a + reg * (1 - a) + 0.5).astype(np.uint8)
 
 
 def _doc_frames(job):
@@ -1278,7 +1450,7 @@ def _doc_frames(job):
         t = k / FPS + off
         img = render_scene(sc, t, f, media, job["cache"])
         img = _transition(img, sc, k, media, job["cache"])
-        yield _finish_frame(img, f, caps, f / FPS, size)
+        yield _finish_frame(img, f, caps, f / FPS, size, overlays=job.get("overlays"))
 
 
 def _cold_frames(job):
@@ -1291,6 +1463,11 @@ def _cold_frames(job):
         dt = (f - s["f0"]) / FPS
         sc = dict(reel[s["ref"]]["scene"], fade_in=False)
         img = render_scene(sc, s["lt0"] + dt, f, media, job["cache"])
+        if s.get("sting"):
+            yield _finish_frame(np.ascontiguousarray(img, np.float32), f, job["caps"], f / FPS, size)
+            continue
+        if plan.get("glitch") and s["f0"] > 0 and f - s["f0"] < 4:
+            img = _glitch(np.ascontiguousarray(img, np.float32), (f - s["f0"] + 1) / 5.0, s["f0"])
         burst = s.get("burst")
         z = 1 + (0.15 if burst else 0.085) * math.exp(-dt * 13)
         sx, sy = D.kick(dt, 15 if burst else 7, 6)
@@ -1300,7 +1477,7 @@ def _cold_frames(job):
             img *= 1 - a
             img += a * D.fl(D.CREAM)
         b = plan.get("badge") or ["HIGHLIGHTS", ""]
-        D._badge(img, f / FPS, plan["dur"], b[0], b[1] if len(b) > 1 else None)
+        D._badge(img, f / FPS, plan.get("mont") or plan["dur"], b[0], b[1] if len(b) > 1 else None)
         yield _finish_frame(img, f, job["caps"], f / FPS, size)
 
 
@@ -1374,12 +1551,19 @@ class ArollComp:
                     D.draw_callout(img, co, t)
                 else:
                     VS.draw_glass_callout(img, co, t, self.job.get("co_frames", {}).get(_co_id(co)), W / 1920.0)
-        AG.grade(img, CFG["genre"], strength=0.45)
-        D.doc_finish(img, k, grain=0.012, strength=0.5)
+        AG.grade(img, CFG["genre"], strength=0.45 * look("grade"))
+        D.doc_finish(img, k, grain=0.012, strength=0.5 * look("finish"))
         u8 = D.to_u8(img)
         c = _cap_at(self.job["caps"], t)
         if c:
             key = (c["t0"], c["text"])
+            if karaoke():
+                from kit import karaoke as KA
+                if key not in self.ypos:
+                    hit = any(_overlap(KA.box(c, H, W), fb) > 0.12 for fb in _faces(u8))
+                    self.ypos[key] = 0.12 if hit else None
+                KA.burn(u8, c, t, self.ypos[key])
+                return u8
             if key not in self.ypos:
                 box = D.caption_box(c["text"], D.CAP_Y, self.size, px=True)
                 hit = any(_overlap(box, fb) > 0.12 for fb in _faces(u8))
@@ -1563,7 +1747,7 @@ def studio_photo(P):
 def attach_callouts(jobs, P, log=print):
     """Render (or reuse) the RGBA glass-panel frames of every A-roll callout."""
     from kit import motion_gfx as G
-    th = AG.THEMES[CFG["genre"]]
+    th = theme()
     done = {}
     for j in jobs:
         if j["kind"] != "aroll":
@@ -1624,6 +1808,8 @@ def scene_cues(sc, media=None):
     elif ty == "scene_25d":
         from kit import depth_25d as DZ
         sem = DZ.cues(sc)
+    elif ty in SVG_TYPES:
+        sem = SV.cues(sc, _BRAND.get("a"))
     else:
         from kit import motion_gfx as G
         sem = G.cues(sc, media)
@@ -1637,19 +1823,39 @@ def sfx_cues(TL, media=None):
     for k, p in enumerate(parts):
         g = p["g0"] / FPS
         if p["role"] == "cold":
+            CS = (CFG.get("cold_open") or {}).get("sfx") or {}
+            st = p["plan"].get("sting")
             cues.append((g, "whoosh", "cold"))
             for j, s in enumerate(p["plan"]["shots"]):
                 t0 = g + s["f0"] / FPS
+                if s.get("sting"):
+                    continue
                 if j:
-                    cues.append((t0 - 0.02, "shutter" if s.get("burst") else "whoosh_s", "cold"))
+                    cues.append((t0 - 0.02, CS.get("cut") or ("shutter" if s.get("burst") else "whoosh_s"), "cold"))
+                    if CS.get("tick"):
+                        cues.append((t0, "clock_tick", "cold"))
                 sc = p["reel"][s["ref"]]["scene"]
                 L = (s["f1"] - s["f0"]) / FPS
                 for lt, kind in scene_cues(sc, media):
                     if s["lt0"] <= lt < s["lt0"] + L and kind in ("thud", "boom", "chime_s", "pop", "bass_hit", "stinger",
-                                                                   "bass_drop", "check", "stamp"):
+                                                                   "bass_drop", "check", "stamp", "card_slam", "glass_crack",
+                                                                   "radar_ping", "phone_buzz", "buzzer"):
                         cues.append((t0 + lt - s["lt0"], kind, "cold"))
-            cues.append((g + max(0.0, p["plan"]["dur"] - 1.75), "horror_riser" if CFG["genre"] == "suspense_thriller"
-                         else "riser", "cold"))
+            riser = "horror_riser" if CFG["genre"] == "suspense_thriller" else "riser"
+            if st:                                             # riser ends exactly where the dead-silence beat starts
+                rl = len(AG.sfx(riser, 0)) / SR
+                cues.append((g + st["t0"] - rl, riser, "cold"))
+                hit = g + st["t0"] + st["silence"]
+                cues += [(hit, "bass_drop", "sting"), (hit, "bass_hit", "sting")]
+                hb = float(CS.get("heartbeat") or 0)
+                tt = g + 0.25
+                while hb and tt < g + st["t0"] - rl:
+                    cues.append((tt, "heartbeat", ""))
+                    tt += hb
+            else:
+                cues.append((g + max(0.0, p["plan"]["dur"] - 1.75), riser, "cold"))
+        elif k > 0 and parts[k - 1]["role"] == "cold" and parts[k - 1]["plan"].get("sting"):
+            pass                                               # the drop already hit on the title flash
         elif k > 0 and parts[k - 1]["role"] == "cold":
             cues.append((g, "bass_drop" if CFG["genre"] in ("case_doc", "suspense_thriller") else "subdrop", "cold"))
         elif k > 0:
@@ -1664,6 +1870,9 @@ def sfx_cues(TL, media=None):
                 for lt, kind in scene_cues(sc, media):
                     if off <= lt < off + L:
                         cues.append((t0 + lt - off, kind, ""))
+        for ov in p.get("overlays") or []:
+            if ov["type"] == "subscribe_popup":
+                cues += [(g + ov["t0"] + lt, kind, "") for lt, kind in SV.overlay_cues(ov)]
         for co in p.get("callouts") or []:
             if co["kind"] in D.CALLOUT_TOPIC:
                 cues += [(g + t, kind, "callout") for t, kind in D.callout_cues(co)]
@@ -1768,9 +1977,11 @@ def build_mix(P, TL, media=None):
     music[i0:i0 + m] += seg * fade[:, None].astype(np.float32)
     sfx_g = 10 ** (A.get("sfx_db", -20) / 20)
     grp = {"cold": 10 ** (A.get("cold_sfx_db", 2) / 20), "callout": 10 ** (A.get("callout_sfx_db", -4) / 20)}
+    grp["sting"] = grp["cold"]
     cues = sfx_cues(TL, media)
     cache = {}
-    for k, (t, kind, g) in enumerate(cues):
+
+    def add_fx(k, t, kind, g):
         ck = (kind, k % 4)
         if ck not in cache:
             cache[ck] = AG.sfx(kind, k % 4).astype(np.float32)
@@ -1781,6 +1992,28 @@ def build_mix(P, TL, media=None):
         m = min(len(clip), n_tot - i)
         if m > 0:
             fx[i:i + m] += clip[:m]
+    for k, (t, kind, g) in enumerate(cues):
+        if g == "sting":
+            continue
+        add_fx(k, t, kind, g)
+    if cold and cold["plan"].get("sting"):
+        st = cold["plan"]["sting"]
+        a0 = int((cold["g0"] / FPS + st["t0"]) * SR)
+        a1 = a0 + int(st["silence"] * SR)
+        r = int(0.004 * SR)
+        mend = min(n_tot, int(amb0 * SR))
+        cut = np.ones(n_tot, np.float32)
+        cut[a0:mend] = 0.0                                         # dead silence, then nothing but the drop
+        cut[max(0, a0 - r):a0] = np.linspace(1, 0, min(r, a0), dtype=np.float32)
+        fx *= cut[:, None]
+        for k, (t, kind, g) in enumerate(cues):
+            if g == "sting":
+                add_fx(k, t, kind, g)
+        mcut = np.ones(n_tot, np.float32)
+        mcut[a0:mend] = 0.0
+        mcut[max(0, a0 - r):a0] = np.linspace(1, 0, min(r, a0), dtype=np.float32)
+        music *= mcut[:, None]
+        voice[a0:a1] = 0.0
     bus = voice + music + fx
     Lb = D.lufs_np(bus)
     gain = 10 ** ((target - Lb) / 20)
@@ -1951,13 +2184,15 @@ def _encoder_proc(out, enc):
 def _code_sig():
     here = os.path.dirname(os.path.abspath(__file__))
     return "|".join("%s:%d" % (f, int(os.path.getmtime(os.path.join(here, f))))
-                    for f in ("engine.py", "doc_kit.py", "depth_25d.py", "virtual_studio.py", "audio_genres.py", "plates.py"))
+                    for f in ("engine.py", "doc_kit.py", "depth_25d.py", "virtual_studio.py", "audio_genres.py", "plates.py", "karaoke.py",
+              "lang.py"))
 
 
 def _job_hash(job):
     j = {k: v for k, v in job.items() if k not in ("out", "enc", "cache")}
     s = json.dumps(j, sort_keys=True, default=str) + _code_sig() + json.dumps(
-        {k: CFG.get(k) for k in ("genre", "captions", "studio", "aroll_mode")}, sort_keys=True, default=str)
+        {k: CFG.get(k) for k in ("genre", "captions", "studio", "aroll_mode", "caption_style", "look", "language")},
+        sort_keys=True, default=str)
     return hashlib.sha1(s.encode()).hexdigest()[:16]
 
 
@@ -2018,6 +2253,12 @@ def stage_plan(a, P):
             print("  %3d %7.2fs %5.1fs  %-19s %-34s | %s" % (
                 s["i"], s["f0"] / FPS, (s["f1"] - s["f0"]) / FPS, s["type"], json.dumps(s["p"], ensure_ascii=False)[:34],
                 cap["text"] if cap else ""))
+        for o in mid.get("overlays") or []:
+            print("  overlay %-16s %7.2f-%6.2fs" % (o["type"], o["t0"], o["t1"]))
+    if not getattr(a, "sample", False):
+        print("\nchapters (final-video times):")
+        for t, lab in chapters(TL):
+            print("  %d:%02d %s" % (int(t // 60), int(t % 60), lab))
     return TL
 
 
@@ -2034,9 +2275,12 @@ def _jobs(TL, P, enc, mattes=True):
     for p in TL["parts"]:
         role = p["role"]
         if role == "middle":
+            attach_overlays(p, P)
             for sc in p["scenes"]:
                 caps = [c for c in p["caps"] if c["t1"] > sc["f0"] / FPS and c["t0"] < sc["f1"] / FPS]
+                ovs = [o for o in p.get("overlays") or [] if o.get("frames") and o["t1"] > sc["f0"] / FPS and o["t0"] < sc["f1"] / FPS]
                 jobs.append(dict(kind="doc", part=p["name"], name="%s_scene_%03d" % (p["name"], sc["i"]), scene=sc, caps=caps,
+                                 overlays=ovs,
                                  cost=sc["dur"] * (0.6 if sc["type"] == "scene_25d" and not sc.get("plate") else 0.25)))
         elif role == "cold":
             step = 2 * FPS
@@ -2065,6 +2309,18 @@ def _jobs(TL, P, enc, mattes=True):
         j["enc"] = enc
     os.makedirs(os.path.join(P.build, _seg_dir()), exist_ok=True)
     return jobs
+
+
+def attach_overlays(part, P, log=print):
+    """RGBA frames of every pop-up overlay of a documentary part (rendered once, cached)."""
+    for ov in part.get("overlays") or []:
+        if ov.get("frames") or ov["type"] != "subscribe_popup":
+            continue
+        try:
+            ov["frames"] = SV.overlay_frames(ov, brand_assets(P), P.cache, W / 1920.0, log=log)
+        except Exception as e:                                     # noqa: BLE001
+            log("  overlay %s failed (%s) -> skipped" % (ov["type"], str(e)[:120]))
+            ov["frames"] = None
 
 
 def _seg_dir():
@@ -2172,6 +2428,7 @@ def stage_render(a, P):
     print("\nDONE %s  (%.1fs, %.1f MB, %.0fs wall)" % (out, d, os.path.getsize(out) / 1e6, time.time() - t0))
     if not a.sample:
         write_credits(P, TL)
+        write_chapters(P, TL)
     return out
 
 
@@ -2184,7 +2441,7 @@ def _still_img(job):
         k = min(sc["f1"] - sc["f0"] - 1, int((sc["f1"] - sc["f0"]) * 0.62))
         f = sc["f0"] + k
         img = render_scene(sc, k / FPS + sc.get("lt_off", 0.0), f, media, job["cache"])
-        u8 = _finish_frame(img, f, job["caps"], f / FPS, size)
+        u8 = _finish_frame(img, f, job["caps"], f / FPS, size, overlays=job.get("overlays"))
         lab = "%d %.1fs %s" % (sc["i"], sc["f0"] / FPS, sc["type"])
     elif job["kind"] == "cold":
         f = job["f"]
@@ -2213,9 +2470,9 @@ def _matte_frame(job, t):
 
 def _still_plates(TL, P, media):
     """Preview: a one-frame plate per map / gfx scene without a full plate (fast)."""
-    th = AG.THEMES[CFG["genre"]]
+    th = theme()
     for sc in _all_scenes(TL):
-        if (sc.get("plate") and not sc.get("plate_times")) or sc["type"] not in MAP_TYPES + GFX_TYPES:
+        if (sc.get("plate") and not sc.get("plate_times")) or sc["type"] not in MAP_TYPES + GFX_TYPES + SVG_TYPES:
             continue
         k = min(sc["f1"] - sc["f0"] - 1, int((sc["f1"] - sc["f0"]) * 0.62)) if "f1" in sc else int(sc["dur"] * FPS * 0.62)
         t = k / FPS + sc.get("lt_off", 0.0)
@@ -2230,6 +2487,10 @@ def _still_plates(TL, P, media):
             if kind == "maps":
                 from kit import maps_3d as M
                 _how, out = M.render_plate(sc, th, path, key, W, H, os.path.join(P.cache, "maps"), times=[t])
+            elif kind == "plates" and PL.have_browser():
+                _how, out = SV.render_plate(sc, th, brand_assets(P), path, key, W, H, os.path.join(P.cache, "plates"), times=[t])
+            elif kind == "plates":
+                continue
             elif PL.have_browser():
                 from kit import motion_gfx as G
                 _how, out = G.render_plate(sc, th, media, path, key, W, H, os.path.join(P.cache, "gfx"), times=[t],
@@ -2254,7 +2515,8 @@ def stage_preview(a, P):
             for sc in p["scenes"]:
                 s2 = dict(sc)
                 caps = [c for c in p["caps"] if c["t1"] > sc["f0"] / FPS and c["t0"] < sc["f1"] / FPS]
-                jobs.append(dict(kind="doc", scene=s2, caps=caps, keep=a.stills, cache=P.cache))
+                ovs = [o for o in p.get("overlays") or [] if o.get("frames") and o["t1"] > sc["f0"] / FPS and o["t0"] < sc["f1"] / FPS]
+                jobs.append(dict(kind="doc", scene=s2, caps=caps, keep=a.stills, cache=P.cache, overlays=ovs))
         elif p["role"] == "cold":
             for s in p["plan"]["shots"][::2]:
                 jobs.append(dict(kind="cold", f=(s["f0"] + s["f1"]) // 2, plan=p["plan"], reel=p["reel"], caps=p["caps"],
@@ -2368,6 +2630,31 @@ def write_credits(P, TL=None):
 
 def stage_credits(a, P):
     write_credits(P)
+
+
+def chapters(TL):
+    """[(seconds in the final video, label)]: 0:00 intro, every chapter_title / chapter_hit scene, every beat with
+    a "chapter" label; entries closer than 10 s to the previous one are dropped (YouTube's minimum)."""
+    out = [(0.0, CFG.get("chapter_intro") or "Intro")]
+    for mid in [p for p in TL["parts"] if p["role"] == "middle"][:1]:
+        g = mid["g0"] / FPS
+        for sc in mid["scenes"]:
+            lab = sc.get("chapter")
+            if not lab and sc["type"] in ("chapter_title", "chapter_hit"):
+                p = sc.get("p") or {}
+                lab = " · ".join(str(x) for x in (p.get("kicker"), p.get("title")) if x)
+            if lab and g + sc["f0"] / FPS - out[-1][0] >= 10:
+                out.append((g + sc["f0"] / FPS, lab))
+    return out
+
+
+def write_chapters(P, TL):
+    rows = chapters(TL)
+    txt = "\n".join("%d:%02d %s" % (int(t // 60), int(t % 60), lab) for t, lab in rows)
+    out = os.path.join(P.work, "chapters.txt")
+    open(out, "w", encoding="utf-8").write(txt + "\n")
+    print("YouTube chapters (%d): %s" % (len(rows), out))
+    return out
 
 
 # ====================================================================== cli helpers

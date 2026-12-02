@@ -342,14 +342,14 @@ def google_fonts_css():
     (Devanagari + Latin subsets only), so rendering never waits on the network.  '' when offline:
     pages then use the system fonts (Noto on Colab, Kohinoor on macOS)."""
     if "v" in _GF_CSS:
-        return _GF_CSS["v"]
+        return _GF_CSS["v"] + EXTRA_CSS
     import re
     import urllib.request
     os.makedirs(FONT_DIR, exist_ok=True)
     cp = os.path.join(FONT_DIR, "fonts_v1.css")
     if os.path.exists(cp):
         _GF_CSS["v"] = open(cp, encoding="utf-8").read()
-        return _GF_CSS["v"]
+        return _GF_CSS["v"] + EXTRA_CSS
     out = ""
     try:
         ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -373,9 +373,10 @@ def google_fonts_css():
     except Exception as e:                                         # noqa: BLE001
         print("  (Google Fonts not cached: %s) -> system fonts" % str(e)[:80])
     _GF_CSS["v"] = out
-    return out
+    return out + EXTRA_CSS
 
 
+EXTRA_CSS = ""                     # kit.lang.apply("en"): Latin + Japanese TTF @font-face rules
 FONT_STACK = ("'Doc Deva','Noto Sans Devanagari','Kohinoor Devanagari','Inter','Noto Sans JP',"
               "'Hiragino Sans','Helvetica Neue',Arial,sans-serif")
 GOOGLE_FONTS = ("https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;600;700;800&"

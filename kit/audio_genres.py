@@ -7,7 +7,9 @@
   music_bed(genre, dur, seed)    continuous underscore, stereo float32 48 kHz, RMS 1/4
   hype_bed(genre, dur, vend)     cold-open bed (voice part + music-only burst) -> (bed, burst index)
   sfx(kind, seed)                procedural SFX (v1 kinds + typewriter, paper_flip, marker, bass_drop,
-                                 glitch, stinger, horror_riser, clock_tick, bass_hit, swell, check, cam_whoosh)
+                                 glitch, stinger, horror_riser, clock_tick, bass_hit, swell, check, cam_whoosh;
+                                 v2.1 UI: mouse_click, bell_chime, phone_buzz, alarm, beep, radar_ping, card_slam,
+                                 glass_crack, buzzer, power_down, denied)
   resolve_cues(genre, cues)      semantic scene cues (reveal, pin, type, stamp, ...) -> concrete SFX
   master(in_wav, out_wav, ...)   -14 LUFS integrated, -1 dBTP true peak (4x oversampled limiter,
                                  measured with ffmpeg ebur128 and iterated)
@@ -271,8 +273,91 @@ def sfx(kind, seed=0):
         y = y / (np.abs(y).max() + 1e-9)
         y[:int(0.004 * SR)] += 0.3
         return _norm(y)
+    v = _sfx_v21(kind, rng, seed)
+    if v is not None:
+        return v
     from . import doc_kit as D
     return D.sfx(kind, seed)
+
+
+def _sfx_v21(kind, rng, seed):
+    """v2.1 UI / digital SFX: mouse_click, bell_chime, phone_buzz, alarm, beep, radar_ping, card_slam,
+    glass_crack, buzzer, power_down, denied (None for other kinds)."""
+    if kind == "mouse_click":                                      # two-stage micro switch click
+        n = int(0.12 * SR)
+        t = np.arange(n) / SR
+        y = _hp(rng.normal(0, 1, n), 2500) * _env(t, 0.0001, 0.004)
+        t2 = np.clip(t - 0.055, 0, None)
+        y += 0.6 * _hp(rng.normal(0, 1, n), 3000) * _env(t2, 0.0001, 0.003) * (t > 0.055)
+        y += 0.5 * np.sin(2 * np.pi * 3200 * t) * _env(t, 0.0002, 0.006)
+        return _norm(y)
+    if kind == "bell_chime":                                       # notification bell: two bright partial-rich strikes
+        n = int(1.4 * SR)
+        t = np.arange(n) / SR
+        y = np.zeros(n)
+        for t0, f in ((0.0, 1318.5), (0.16, 1760.0)):
+            tt = np.clip(t - t0, 0, None)
+            for h, a in ((1, 1.0), (2.76, 0.42), (5.4, 0.18)):
+                y += a * np.sin(2 * np.pi * f * h * tt) * _env(tt, 0.002, 0.45 / h) * (t >= t0)
+        return _norm(_st(y, 0.3, seed))
+    if kind == "phone_buzz":                                       # vibrate motor, 0.75 s
+        n = int(0.75 * SR)
+        t = np.arange(n) / SR
+        gate = ((t % 0.38) < 0.28).astype(float)
+        y = np.sign(np.sin(2 * np.pi * 150 * t)) * 0.6 + np.sin(2 * np.pi * 300 * t) * 0.4
+        y = _lp(y * gate * (1 + 0.3 * np.sin(2 * np.pi * 23 * t)), 1200)
+        return _norm(y * np.clip(t / 0.01, 0, 1))
+    if kind in ("alarm", "beep"):
+        reps = 4 if kind == "alarm" else 2
+        n = int((0.18 * reps + 0.1) * SR)
+        t = np.arange(n) / SR
+        y = np.zeros(n)
+        for k in range(reps):
+            tt = t - 0.18 * k
+            m = (tt >= 0) & (tt < 0.09)
+            y[m] += np.sign(np.sin(2 * np.pi * (2900 if kind == "alarm" else 3900) * tt[m])) * 0.5
+        return _norm(_lp(y, 7000))
+    if kind == "radar_ping":                                       # sonar ping with a soft echo
+        n = int(1.6 * SR)
+        t = np.arange(n) / SR
+        y = np.sin(2 * np.pi * 1450 * t) * _env(t, 0.002, 0.35)
+        te = np.clip(t - 0.28, 0, None)
+        y += 0.35 * np.sin(2 * np.pi * 1450 * te) * _env(te, 0.01, 0.4) * (t > 0.28)
+        return _norm(_st(y, 0.5, seed))
+    if kind == "card_slam":                                        # low thump + paper slap
+        n = int(0.9 * SR)
+        t = np.arange(n) / SR
+        y = np.sin(2 * np.pi * np.cumsum(70 + 90 * np.exp(-t / 0.03)) / SR) * _env(t, 0.001, 0.22)
+        y += 0.8 * AU.bandpass(rng.normal(0, 1, n), 900, 6000) * _env(t, 0.0005, 0.03)
+        return _norm(np.tanh(1.5 * y))
+    if kind == "glass_crack":
+        n = int(0.8 * SR)
+        y = np.zeros(n)
+        tt = 0.0
+        while tt < 0.5:
+            a = int(tt * SR)
+            L = min(int(0.02 * SR), n - a)
+            y[a:a + L] += _hp(rng.normal(0, 1, L), 3500) * np.exp(-np.arange(L) / (0.003 * SR)) * rng.uniform(0.3, 1.0)
+            tt += rng.exponential(0.035)
+        return _norm(_st(y, 0.6, seed))
+    if kind == "buzzer":                                           # harsh exam-hall buzzer, 0.9 s
+        n = int(0.9 * SR)
+        t = np.arange(n) / SR
+        y = sum(np.sign(np.sin(2 * np.pi * f * t)) for f in (196.0, 207.7)) * 0.5
+        y = _lp(y, 2500) * np.clip(t / 0.01, 0, 1) * np.clip((0.9 - t) / 0.05, 0, 1)
+        return _norm(y)
+    if kind == "power_down":                                       # falling sine + click
+        n = int(0.7 * SR)
+        t = np.arange(n) / SR
+        y = np.sin(2 * np.pi * np.cumsum(900 * np.exp(-t / 0.18) + 60) / SR) * _env(t, 0.002, 0.35)
+        y[:int(0.004 * SR)] += 0.6
+        return _norm(y)
+    if kind == "denied":                                           # two-tone low error beep
+        n = int(0.45 * SR)
+        t = np.arange(n) / SR
+        y = np.sin(2 * np.pi * 330 * t) * ((t < 0.16)) + np.sin(2 * np.pi * 247 * t) * ((t > 0.2) & (t < 0.4))
+        return _norm(_lp(y, 3000) * 0.8)
+    return None
 
 
 # semantic cue -> concrete sound per genre ("" = silent)
@@ -297,7 +382,9 @@ CUE_MAP = {
 TRIM = dict(whoosh=0.8, whoosh_s=0.45, paper=0.9, chime=0.8, chime_s=0.7, thud=1.0, boom=1.5, tick=0.45,
             scratch=0.35, tap=0.8, pop=0.8, shutter=0.65, riser=0.9, subdrop=2.2, heartbeat=1.2, typewriter=0.45,
             paper_flip=0.8, marker=0.55, bass_drop=1.6, bass_hit=1.3, glitch=0.55, stinger=1.0, horror_riser=0.8,
-            clock_tick=0.5, swell=0.5, check=0.6, cam_whoosh=0.75)
+            clock_tick=0.5, swell=0.5, check=0.6, cam_whoosh=0.75,
+            mouse_click=0.55, bell_chime=0.55, phone_buzz=0.7, alarm=0.4, beep=0.4, radar_ping=0.45, card_slam=1.1,
+            glass_crack=0.55, buzzer=0.5, power_down=0.6, denied=0.5)
 
 
 def resolve_cues(genre, cues):

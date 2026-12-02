@@ -52,6 +52,12 @@ Do this, in order, without rendering anything:
     (`colab/render_studio.ipynb`: set `PROJECT = "<slug>"`, run 1 → 2 → 3 → 4 with `PREVIEW_TEST = True`, then False).
     Do not render, commit or push unless the user asks.
 
+**English / 100 % digital projects** (the script is English, or the note says "no stock media"): set `"language": "en"`
+(pace 2.6 words/s), `"caption_style": "karaoke"`, `"media_mode": "digital_only"` (no `media`, no photo / `scene_25d` beats),
+build the beat sheet from the 2.5D SVG scene types + maps + motion cards (CLAUDE.md "v2.1"), give key moments beat
+`cues`, add `brand` + a `subscribe_outro` beat (+ optional `subscribe_popup` overlay); titles / description in English.
+Reference: `projects/jlpt_tips_en/`.
+
 Rules: real crimes and tragedies are told respectfully — no graphic violence, no named private individuals, no faces
 of victims; facts the script states are kept, nothing is invented (hedge numbers with "करिब" only if the user did);
 never use a real newspaper, agency or company name as a fake `masthead` — use generic names ("दैनिक समाचार",

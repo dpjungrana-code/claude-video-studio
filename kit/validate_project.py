@@ -24,13 +24,23 @@ MAP_STYLES = ("satellite_3d", "buildings_3d", "dark_tactical")
 MOVES = ("dolly_in", "orbit_left", "orbit_right", "crane_up", "dread_push")
 V2 = ("map_3d_flyover", "scene_25d", "evidence_board", "document_highlight", "dossier_card", "timeline_3d", "stat_kinetic",
       "split_compare", "quote_cinema", "chapter_title", "checklist_pro")
+try:
+    from kit.svg_scenes import TYPES as SVG, MAXLEN as SVG_MAX
+except Exception:                                                  # noqa: BLE001
+    SVG, SVG_MAX = (), {}
+V2 = V2 + tuple(SVG)
 V1 = ("photo", "clip", "title", "statement", "numbered", "news_highlight", "keyword_spotlight", "omr_animation",
       "exam_checklist", "calendar_countdown")
 TOP = {"title", "slug", "genre", "aroll_mode", "language", "sources", "auto_trim", "trim", "xfade", "cut_lead", "asr_model",
        "asr_prompt", "audio", "captions", "spoken", "sync", "sample", "cold_open", "studio", "aroll", "media", "media_drop",
        "captures", "fill_pool", "beats", "depth", "deva_digits", "output", "local_media", "fill_25d", "notes", "titles",
-       "_comment", "format"}
+       "_comment", "format", "media_mode", "caption_style", "overlays", "brand", "theme", "look", "chapter_intro"}
+LANGS = ("ne", "en")
+CAPTION_STYLES = ("classic", "karaoke")
+MEDIA_MODES = ("stock", "digital_only")
+OVERLAYS = ("subscribe_popup",)
 WPS = 2.4                                    # spoken Nepali narration ~2.2-2.6 words / s
+WPS_LANG = {"ne": 2.4, "en": 2.6}            # English narration ~150-160 words / min
 
 # lat, lng of places scripts often name (sanity check for coordinates; not exhaustive)
 GAZETTEER = {
@@ -173,18 +183,28 @@ REQ = {
     "chapter_title": lambda p: p.get("title"),
     "checklist_pro": lambda p: isinstance(p.get("items"), list) and p["items"],
     "scene_25d": lambda p: p.get("key") or p.get("img"),
+    "kinetic_text": lambda p: isinstance(p.get("lines"), list) and p["lines"],
+    "quiz_hud": lambda p: p.get("stage", "passage") in ("passage", "reveal"),
+    "dokkai_scanner": lambda p: p.get("mode", "panic") in ("panic", "question_first"),
+    "omr_sheet": lambda p: p.get("mode", "stop") in ("stop", "fill"),
 }
 REQ_MSG = {"evidence_board": "p.items [{label, key?, note?}]", "document_highlight": "p.highlight (a phrase in p.body) or p.box",
            "dossier_card": "p.title + p.fields [[label, value]]", "timeline_3d": "p.events [{date, title, sub?}]",
            "stat_kinetic": "numeric p.value", "split_compare": "p.left {title, lines} + p.right {...}",
            "quote_cinema": "p.quote", "chapter_title": "p.title", "checklist_pro": "p.items [text | {text, state}]",
-           "scene_25d": "p.key (a media key with a photo) or p.img"}
+           "scene_25d": "p.key (a media key with a photo) or p.img", "kinetic_text": "p.lines [1-3 short lines]",
+           "quiz_hud": "p.stage passage | reveal", "dokkai_scanner": "p.mode panic | question_first",
+           "omr_sheet": "p.mode stop | fill"}
 
 
-def check_beat(r, k, b, media_keys):
+def check_beat(r, k, b, media_keys, digital=False):
     where = "beats[%d]" % k
     ty = b.get("type")
     p = b.get("p") or {}
+    if digital and ty in ("photo", "clip", "scene_25d") and (p.get("key") not in media_keys or not p.get("key")):
+        r.e(where, "%s needs a photo: media_mode digital_only fetches no stock media (use local_media or an SVG / map scene)" % ty)
+    if b.get("cues") is not None and not (isinstance(b["cues"], dict) and all(isinstance(v, str) for v in b["cues"].values())):
+        r.e(where, "cues must be {\"name\": \"spoken phrase\"}")
     if ty not in V2 + V1:
         r.e(where, "unknown type %r (v2: %s)" % (ty, ", ".join(V2)))
         return
@@ -242,6 +262,16 @@ def validate(path, work=None):
             r.w("project.json", "unknown key %r (typo?)" % k)
     if not cfg.get("title"):
         r.w("title", "empty")
+    lang = cfg.get("language", "ne")
+    if lang not in LANGS:
+        r.e("language", "%r not one of %s" % (lang, ", ".join(LANGS)))
+    if cfg.get("caption_style", "classic") not in CAPTION_STYLES:
+        r.e("caption_style", "%r not one of %s" % (cfg.get("caption_style"), ", ".join(CAPTION_STYLES)))
+    mm = cfg.get("media_mode", "stock")
+    if mm not in MEDIA_MODES:
+        r.e("media_mode", "%r not one of %s" % (mm, ", ".join(MEDIA_MODES)))
+    digital = mm == "digital_only"
+    wps = WPS_LANG.get(lang, WPS)
     g = cfg.get("genre", "case_doc")
     if g not in GENRES:
         r.e("genre", "%r not one of %s" % (g, ", ".join(GENRES)))
@@ -264,20 +294,31 @@ def validate(path, work=None):
         script = open(sp, encoding="utf-8-sig").read()
         if not script.strip():
             r.e("script.txt", "empty")
-        elif not re.search("[ऀ-ॿ]", script):
-            r.w("script.txt", "no Devanagari text found (Nepali script expected)")
+        elif lang == "ne" and not re.search("[ऀ-ॿ]", script):
+            r.w("script.txt", "no Devanagari text found (Nepali script expected; set \"language\": \"en\" for English)")
+        elif lang == "en" and re.search("[ऀ-ॿ]", script):
+            r.w("script.txt", "Devanagari text in an English (language en) script")
+        if re.search(r"\[(?:[a-z ]+)\]|\((?:pause|laughs|whisper\w*|excited\w*|sigh\w*)\)", script, re.I) and lang == "en":
+            r.w("script.txt", "looks like TTS expression tags ([...] / (pause)) are still in the text: they would show in the captions")
     words = [_nk(w) for w in re.sub(r"^#.*$", " ", script, flags=re.M).split() if _nk(w)]
     media_keys = set((cfg.get("media") or {}).keys()) | set((cfg.get("local_media") or {}).keys())
     for k, m in (cfg.get("media") or {}).items():
+        if digital:
+            r.e("media.%s" % k, "media_mode digital_only: no Wikimedia / Pexels entries allowed (remove 'media' or use local_media)")
+            continue
         if not isinstance(m, dict) or not (m.get("commons") or m.get("pexels") or m.get("capture")):
             r.e("media.%s" % k, "needs commons: [queries] and/or pexels: \"query\"")
+    if digital:
+        media_keys = set((cfg.get("local_media") or {}).keys())
+        if (cfg.get("studio") or {}).get("photo_query"):
+            r.e("studio.photo_query", "media_mode digital_only: no Commons studio photo (drop studio_bg.jpg in the media folder)")
     beats = cfg.get("beats") or []
     if not beats:
         r.e("beats", "no beats: the documentary would be one long photo")
     pos, prev_ty, last_i = [], None, -1
     counts = {}
     for k, b in enumerate(beats):
-        check_beat(r, k, b, media_keys)
+        check_beat(r, k, b, media_keys, digital)
         ty = b.get("type")
         counts[ty] = counts.get(ty, 0) + 1
         if prev_ty and ty == prev_ty:
@@ -301,18 +342,23 @@ def validate(path, work=None):
                     r.e("beats[%d]" % k, "cue %r comes before the previous beat's cue in the script" % cue)
                 pos.append((k, hit))
                 last_i = max(last_i, hit)
+                for name, ph in (b.get("cues") or {}).items():
+                    tk = [_nk(x) for x in str(ph).split() if _nk(x)]
+                    if tk and not any(all((words[i + j] == q) if j < len(tk) - 1 else words[i + j].startswith(q)
+                                          for j, q in enumerate(tk)) for i in range(hit, len(words) - len(tk) + 1)):
+                        r.w("beats[%d]" % k, "cues.%s %r not found after the beat cue (the scene uses its default timing)" % (name, ph))
     for (k0, i0), (k1, i1) in zip(pos, pos[1:]):
-        sec = (i1 - i0) / WPS
+        sec = (i1 - i0) / wps
         if sec > max(9.5, float(beats[k0].get("max") or 0) + 1) and \
                 beats[k0].get("type") not in ("timeline_3d", "keyword_spotlight", "omr_animation"):
             r.w("beats[%d]" % k0, "~%.0f s until the next beat: add a visual (target 4-7 s)" % sec)
         elif sec < 2.2:
             r.w("beats[%d]" % k1, "only ~%.1f s after the previous beat (cuts < 1.2 s are merged)" % sec)
     if pos and words:
-        tail = (len(words) - pos[-1][1]) / WPS
-        if tail > 10:
+        tail = (len(words) - pos[-1][1]) / wps
+        if tail > max(10, float(beats[pos[-1][0]].get("max") or 0) + 1):
             r.w("beats", "last beat covers ~%.0f s of narration: the engine fills it with B-roll" % tail)
-    if beats and len(words) / WPS > 60 and not any(b.get("type") == "map_3d_flyover" for b in beats):
+    if beats and len(words) / wps > 60 and not any(b.get("type") == "map_3d_flyover" for b in beats):
         r.w("beats", "no map_3d_flyover: every place the script names should get a map")
     # A-roll
     co = ((cfg.get("aroll") or {}).get("callouts") or {})
@@ -331,6 +377,40 @@ def validate(path, work=None):
                 toks = [_nk(x) for x in str(h.get(key, "")).split() if _nk(x)]
                 if not toks or not any(words[i:i + len(toks)] == toks for i in range(len(words))):
                     r.w("cold_open.hooks[%d]" % k, "%s %r not found verbatim in script.txt" % (key, h.get(key)))
+    # overlays / brand (subscribe outro + pop-up)
+    for k, o in enumerate(cfg.get("overlays") or []):
+        if o.get("type", "subscribe_popup") not in OVERLAYS:
+            r.e("overlays[%d]" % k, "type %r not one of %s" % (o.get("type"), ", ".join(OVERLAYS)))
+        if not o.get("cue") and "at" not in o:
+            r.e("overlays[%d]" % k, "needs cue (spoken phrase) or at (seconds)")
+        elif o.get("cue") and words:
+            tk = [_nk(x) for x in o["cue"].split() if _nk(x)]
+            if not any(words[i:i + len(tk)] == tk for i in range(len(words))):
+                r.e("overlays[%d]" % k, "cue %r not found in script.txt" % o["cue"])
+    uses_brand = any(b.get("type") in ("subscribe_outro", "jlpt_ladder") for b in beats) or cfg.get("overlays")
+    if uses_brand:
+        br = cfg.get("brand") or {}
+        for key in ("name", "handle", "url"):
+            if not br.get(key):
+                r.w("brand", "brand.%s is empty (shown on the subscribe outro / pop-up)" % key)
+        if work and os.path.isdir(work):
+            try:
+                from kit.svg_scenes import find_brand
+                lg, chn = find_brand(work, br)
+                r.ok.append("brand: logo %s, channel screenshot %s" % (os.path.basename(lg) if lg else "MISSING (vector ninja)",
+                                                                       os.path.basename(chn) if chn else "MISSING (vector card)"))
+            except Exception:                                      # noqa: BLE001
+                pass
+    if cfg.get("caption_style") == "karaoke" or lang == "en":
+        try:
+            from kit import lang as LG
+            from PIL import ImageFont
+            for role in ("latin", "jp"):
+                fp, idx = LG.ttf(role)
+                ImageFont.truetype(fp, 40, index=idx)
+                r.ok.append("caption font (%s): %s" % (role, os.path.basename(fp)))
+        except Exception as e:                                     # noqa: BLE001
+            r.e("fonts", "no usable Latin / Japanese caption font: %s" % e)
     # fonts / shaping
     try:
         from PIL import features
@@ -342,7 +422,7 @@ def validate(path, work=None):
     except Exception as e:                                         # noqa: BLE001
         r.e("fonts", "no Devanagari font: %s" % e)
     r.ok.append("beats: %d (%s)" % (len(beats), ", ".join("%s %d" % kv for kv in sorted(counts.items(), key=lambda x: -x[1]))))
-    r.ok.append("script: %d words, ~%.1f min of narration at %.1f words/s" % (len(words), len(words) / WPS / 60, WPS))
+    r.ok.append("script: %d words, ~%.1f min of narration at %.1f words/s" % (len(words), len(words) / wps / 60, wps))
     return r, cfg
 
 
